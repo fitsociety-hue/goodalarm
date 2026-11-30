@@ -1,68 +1,167 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { addConfigApi, updateConfigApi } from '../services/api';
-import { ArrowLeft, Save, RefreshCw } from 'lucide-react';
+import { addConfigApi, updateConfigApi, verifySheetApi } from '../services/api';
+import { PROGRAM_CATEGORIES, buildPreviewMessage, formatDateLabel } from '../utils/programHelpers';
+import {
+  ArrowLeft, Save, RefreshCw, CheckCircle2, AlertCircle, FileSpreadsheet,
+  BellRing, FolderPlus, MessageSquare, Link2,
+} from 'lucide-react';
 
 export default function ConfigForm() {
   const navigate = useNavigate();
   const location = useLocation();
   const [user, setUser] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [sheetInfo, setSheetInfo] = useState(null);
   const [message, setMessage] = useState({ type: '', text: '' });
+  const toastTimer = useRef(null);
 
-  // If we came from clicking "Edit", we pass the config in location.state
   const existingConfig = location.state?.config || null;
+  const returnTo = location.state?.returnTo || '/dashboard';
 
-  const [currentConfig, setCurrentConfig] = useState(existingConfig || {
-    configId: '', name: '', sheetUrl: '', chatWebhook: '', startDate: '', endDate: '', weekdaysOnly: false
+  const [currentConfig, setCurrentConfig] = useState(() => {
+    if (existingConfig) {
+      return {
+        configId: existingConfig.configId || '',
+        name: existingConfig.name || '',
+        category: existingConfig.category || '프로그램',
+        manager: existingConfig.manager || '',
+        capacity: existingConfig.capacity ? String(existingConfig.capacity) : '',
+        description: existingConfig.description || '',
+        formUrl: existingConfig.formUrl || '',
+        sheetUrl: existingConfig.sheetUrl || '',
+        chatWebhook: existingConfig.chatWebhook || '',
+        startDate: formatDateLabel(existingConfig.startDate) || '',
+        endDate: formatDateLabel(existingConfig.endDate) || '',
+        weekdaysOnly: Boolean(existingConfig.weekdaysOnly),
+        isActive: existingConfig.isActive !== false,
+        customMessage: existingConfig.customMessage || '',
+      };
+    }
+    return {
+      configId: '',
+      name: '',
+      category: '교육',
+      manager: '',
+      capacity: '',
+      description: '',
+      formUrl: '',
+      sheetUrl: '',
+      chatWebhook: '',
+      startDate: '',
+      endDate: '',
+      weekdaysOnly: false,
+      isActive: true,
+      customMessage: '',
+    };
   });
 
   useEffect(() => {
     const userData = localStorage.getItem('goodalarm_user');
     if (!userData) {
       navigate('/');
-    } else {
-      setUser(JSON.parse(userData));
+      return;
     }
-  }, [navigate]);
+    const parsed = JSON.parse(userData);
+    setUser(parsed);
+    if (!existingConfig) {
+      setCurrentConfig((prev) => ({
+        ...prev,
+        manager: prev.manager || `${parsed.team} ${parsed.name}`,
+      }));
+    }
+    return () => {
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    };
+  }, [navigate, existingConfig]);
 
   const showMessage = (type, text) => {
     setMessage({ type, text });
-    setTimeout(() => setMessage({ type: '', text: '' }), 5000);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setMessage({ type: '', text: '' }), 5500);
   };
 
   const handleConfigChange = (e) => {
     const { name, value, type, checked } = e.target;
-    setCurrentConfig(prev => ({ ...prev, [name]: type === 'checkbox' ? checked : value }));
+    if (name === 'capacity' && value !== '' && !/^\d*$/.test(value)) return;
+    if (name === 'sheetUrl') setSheetInfo(null);
+    setCurrentConfig((prev) => ({ ...prev, [name]: type === 'checkbox' ? checked : value }));
   };
 
-  const saveConfig = async () => {
+  const handleVerifySheet = async () => {
+    const url = currentConfig.sheetUrl.trim();
+    if (!url || !url.includes('docs.google.com/spreadsheets')) {
+      showMessage('error', '올바른 구글 스프레드시트 URL을 먼저 입력해주세요.');
+      return;
+    }
+    setVerifying(true);
+    setSheetInfo(null);
+    try {
+      const res = await verifySheetApi(url);
+      if (res?.success) {
+        setSheetInfo(res);
+        showMessage('success', res.message);
+      } else {
+        setSheetInfo({ success: false, message: res?.message || '연결 실패' });
+        showMessage('error', res?.message || '스프레드시트에 접근할 수 없습니다.');
+      }
+    } catch {
+      showMessage('error', '스프레드시트 연결 확인 중 오류가 발생했습니다.');
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const saveConfig = async (e) => {
+    e.preventDefault();
     if (!user) return;
-    if (!currentConfig.name || !currentConfig.sheetUrl || !currentConfig.chatWebhook) {
-      showMessage('error', '알람 이름, 스프레드시트 URL, 웹훅 URL을 모두 입력해주세요.');
+
+    if (!currentConfig.name.trim()) {
+      showMessage('error', '프로그램/교육 이름을 입력해주세요.');
+      return;
+    }
+    if (!currentConfig.sheetUrl.trim().includes('docs.google.com/spreadsheets')) {
+      showMessage('error', '올바른 구글 스프레드시트 URL을 입력해주세요.');
+      return;
+    }
+    if (!currentConfig.chatWebhook.trim().startsWith('https://')) {
+      showMessage('error', '올바른 구글 챗 웹훅 URL(https://...)을 입력해주세요.');
+      return;
+    }
+    if (currentConfig.startDate && currentConfig.endDate && currentConfig.startDate > currentConfig.endDate) {
+      showMessage('error', '종료일은 시작일보다 빠를 수 없습니다.');
       return;
     }
 
+    const payload = {
+      ...currentConfig,
+      name: currentConfig.name.trim(),
+      manager: currentConfig.manager.trim(),
+      description: currentConfig.description.trim(),
+      formUrl: currentConfig.formUrl.trim(),
+      sheetUrl: currentConfig.sheetUrl.trim(),
+      chatWebhook: currentConfig.chatWebhook.trim(),
+      customMessage: currentConfig.customMessage.trim(),
+      capacity: currentConfig.capacity ? parseInt(currentConfig.capacity, 10) : 0,
+    };
+
     setSaving(true);
     try {
-      let res;
-      if (currentConfig.configId) {
-        res = await updateConfigApi(user.userId, currentConfig.configId, currentConfig);
-      } else {
-        res = await addConfigApi(user.userId, currentConfig);
-      }
+      const res = currentConfig.configId
+        ? await updateConfigApi(user.userId, currentConfig.configId, payload)
+        : await addConfigApi(user.userId, payload);
 
       if (res && res.success) {
-        // Use history state to pass success message if needed, or simply navigate
-        navigate('/dashboard');
+        navigate(returnTo, {
+          state: { toast: { type: 'success', text: res.message || '저장되었습니다.' } },
+        });
+      } else if (res && Object.keys(res).length === 0) {
+        showMessage('error', '🚫 구글 앱스 스크립트 구버전이 실행 중입니다. v6.0 배포를 진행해주세요.');
       } else {
-        if (res && Object.keys(res).length === 0) {
-           showMessage('error', '🚫 구글 앱스 스크립트 배포가 실패했습니다! 옛날 코드가 실행되고 있습니다.');
-        } else {
-           showMessage('error', res?.message || '저장 실패');
-        }
+        showMessage('error', res?.message || '저장에 실패했습니다.');
       }
-    } catch (err) {
+    } catch {
       showMessage('error', '서버 통신 오류가 발생했습니다.');
     } finally {
       setSaving(false);
@@ -71,99 +170,317 @@ export default function ConfigForm() {
 
   if (!user) return null;
 
+  const previewText = buildPreviewMessage(
+    {
+      ...currentConfig,
+      capacity: currentConfig.capacity ? parseInt(currentConfig.capacity, 10) : 0,
+      applicantCount: sheetInfo?.success ? (sheetInfo.applicantCount || 0) + 1 : 1,
+    },
+    sheetInfo?.headers || []
+  );
+
   return (
-    <div className="container animate-fade-in" style={{ padding: '2rem', maxWidth: '800px', margin: '0 auto' }}>
-      
+    <div className="container-narrow animate-fade-in">
       {message.text && (
-        <div style={{ 
-          position: 'fixed', top: '20px', left: '50%', transform: 'translateX(-50%)', zIndex: 9999,
-          padding: '1rem 2rem', borderRadius: '8px',
-          background: message.type === 'error' ? '#FEE2E2' : '#D1FAE5',
-          color: message.type === 'error' ? '#B91C1C' : '#065F46',
-          boxShadow: 'var(--shadow-md)', fontWeight: 'bold'
-        }}>
+        <div className={`toast-banner ${message.type === 'error' ? 'toast-error' : 'toast-success'}`}>
           {message.text}
         </div>
       )}
 
-      <button 
-        onClick={() => navigate('/dashboard')} 
-        className="btn btn-secondary" 
-        style={{ marginBottom: '1.5rem', display: 'flex', alignItems: 'center', gap: '0.5rem', padding: '0.5rem 1rem' }}
-      >
-        <ArrowLeft size={18} /> 돌아가기
+      <button onClick={() => navigate(returnTo)} className="btn btn-secondary btn-sm" style={{ marginBottom: '1.25rem' }}>
+        <ArrowLeft size={16} /> 돌아가기
       </button>
 
-      <section className="glass-panel" style={{ padding: '2.5rem' }}>
-        <h2 style={{ top: 0, marginTop: 0, marginBottom: '2rem', color: 'var(--primary)', borderBottom: '2px solid var(--surface-border)', paddingBottom: '1rem' }}>
-          {currentConfig.configId ? '알람 설정 수정' : '새 알람 설정 추가'}
-        </h2>
-        
-        <div style={{ display: 'grid', gap: '1.5rem' }}>
-          <div className="input-group" style={{ marginBottom: 0 }}>
-            <label htmlFor="name" style={{ fontWeight: 'bold', fontSize: '1.05rem' }}>알람 시스템 이름 <span style={{color: '#B91C1C'}}>*</span></label>
-            <input type="text" id="name" name="name" className="input-field" placeholder="예: 2026 복지관 만족도 조사" value={currentConfig.name} onChange={handleConfigChange} required />
-            <small style={{ color: 'var(--text-muted)', display: 'block', marginTop: '0.4rem' }}>목록에서 식별하기 위한 용도입니다.</small>
-          </div>
-
-          <div className="input-group" style={{ marginBottom: 0 }}>
-            <label htmlFor="sheetUrl" style={{ fontWeight: 'bold', fontSize: '1.05rem' }}>모니터링할 구글 스프레드시트 URL <span style={{color: '#B91C1C'}}>*</span></label>
-            <input type="text" id="sheetUrl" name="sheetUrl" className="input-field" placeholder="https://docs.google.com/spreadsheets/d/..." value={currentConfig.sheetUrl} onChange={handleConfigChange} required />
-            <small style={{ color: 'var(--text-muted)', display: 'block', marginTop: '0.4rem' }}>데이터가 수집되는 구글 폼 응답 스프레드시트 주소를 입력하세요.</small>
-          </div>
-
-          <div className="input-group" style={{ marginBottom: 0 }}>
-            <label htmlFor="chatWebhook" style={{ fontWeight: 'bold', fontSize: '1.05rem' }}>구글 챗 웹훅(Webhook) URL <span style={{color: '#B91C1C'}}>*</span></label>
-            <input type="text" id="chatWebhook" name="chatWebhook" className="input-field" placeholder="https://chat.googleapis.com/v1/spaces/..." value={currentConfig.chatWebhook} onChange={handleConfigChange} required />
-            <small style={{ color: 'var(--text-muted)', display: 'block', marginTop: '0.4rem' }}>알람을 받을 구글 챗 스페이스의 웹훅 주소입니다.</small>
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '1.5rem', marginTop: '0.5rem' }}>
-            <div className="input-group" style={{ marginBottom: 0 }}>
-              <label htmlFor="startDate" style={{ fontWeight: 'bold' }}>시작일 (선택)</label>
-              <input type="date" id="startDate" name="startDate" className="input-field" value={currentConfig.startDate} onChange={handleConfigChange} />
-            </div>
-            <div className="input-group" style={{ marginBottom: 0 }}>
-              <label htmlFor="endDate" style={{ fontWeight: 'bold' }}>종료일 (선택)</label>
-              <input type="date" id="endDate" name="endDate" className="input-field" value={currentConfig.endDate} onChange={handleConfigChange} />
-            </div>
-          </div>
-          
-          <div className="input-group glass-panel" style={{ display: 'flex', alignItems: 'flex-start', gap: '1rem', marginTop: '1rem', padding: '1.5rem', background: 'rgba(255,255,255,0.4)', border: '1px solid var(--surface-border)' }}>
-            <input type="checkbox" id="weekdaysOnly" name="weekdaysOnly" checked={currentConfig.weekdaysOnly} onChange={handleConfigChange} style={{ width: '20px', height: '20px', marginTop: '0.2rem', cursor: 'pointer' }} />
-            <div>
-              <label htmlFor="weekdaysOnly" style={{ margin: 0, cursor: 'pointer', fontWeight: 'bold', fontSize: '1.1rem', color: 'var(--text-main)' }}>평일(월~금)에만 알람 받기</label>
-              <p style={{ margin: '0.5rem 0 0 0', color: 'var(--text-muted)', fontSize: '0.95rem', lineHeight: '1.5' }}>
-                체크 시, 주말(토, 일)에 신청된 응답은 알람이 발송되지 않으며,<br/>
-                <strong>월요일 오전 9시에 일괄적으로 취합되어 발송</strong>됩니다.
-              </p>
-            </div>
-          </div>
+      <section className="glass-panel">
+        <div style={{ borderBottom: '1px solid var(--border-subtle)', paddingBottom: '1rem', marginBottom: '1.5rem' }}>
+          <h1 style={{ fontSize: '1.45rem', color: 'var(--primary)', marginBottom: '0.25rem' }}>
+            {currentConfig.configId ? '프로그램 · 교육 설정 수정' : '새 프로그램 · 교육 만들기'}
+          </h1>
+          <p style={{ fontSize: '0.88rem', margin: 0 }}>
+            교육·프로그램·행사 정보를 등록하고 구글 설문 응답 시트와 구글 챗 알람을 연동하세요.
+          </p>
         </div>
 
-        <div style={{ marginTop: '3rem', display: 'flex', gap: '1rem' }}>
-          <button onClick={() => navigate('/dashboard')} className="btn btn-secondary" style={{ flex: 1, padding: '1rem', fontSize: '1.1rem' }}>
-            취소
-          </button>
-          <button onClick={saveConfig} className="btn" style={{ flex: 2, padding: '1rem', fontSize: '1.1rem', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '0.5rem' }} disabled={saving}>
-            {saving ? <RefreshCw className="animate-spin" size={20} /> : <Save size={20} />} 
-            {saving ? '저장 중...' : '저장하기'}
-          </button>
-        </div>
+        <form onSubmit={saveConfig} style={{ display: 'flex', flexDirection: 'column', gap: '1.35rem' }}>
+          {/* ── 섹션 1: 기본 정보 ── */}
+          <div className="form-section">
+            <div className="form-section-title">
+              <FolderPlus size={18} /> 1. 기본 정보
+            </div>
+
+            <div className="input-group">
+              <label>분류 <span style={{ color: '#DC2626' }}>*</span></label>
+              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                {PROGRAM_CATEGORIES.map((cat) => {
+                  const selected = currentConfig.category === cat.id;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setCurrentConfig((prev) => ({ ...prev, category: cat.id }))}
+                      className="filter-chip"
+                      style={selected ? {
+                        background: cat.bg,
+                        color: cat.color,
+                        borderColor: cat.color,
+                        boxShadow: `0 0 0 2px ${cat.border}`,
+                      } : undefined}
+                    >
+                      {cat.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="input-group">
+              <label htmlFor="name">프로그램 / 교육 / 행사명 <span style={{ color: '#DC2626' }}>*</span></label>
+              <input
+                type="text"
+                id="name"
+                name="name"
+                className="input-field"
+                placeholder="예: 2026 상반기 디지털 리터러시 교육"
+                value={currentConfig.name}
+                onChange={handleConfigChange}
+                required
+              />
+            </div>
+
+            <div className="form-grid-2">
+              <div className="input-group" style={{ marginBottom: 0 }}>
+                <label htmlFor="manager">담당자</label>
+                <input
+                  type="text"
+                  id="manager"
+                  name="manager"
+                  className="input-field"
+                  placeholder="예: 기획팀 홍길동"
+                  value={currentConfig.manager}
+                  onChange={handleConfigChange}
+                />
+              </div>
+              <div className="input-group" style={{ marginBottom: 0 }}>
+                <label htmlFor="capacity">모집 정원 (명 · 비워두면 무제한)</label>
+                <input
+                  type="text"
+                  id="capacity"
+                  name="capacity"
+                  inputMode="numeric"
+                  className="input-field"
+                  placeholder="예: 30"
+                  value={currentConfig.capacity}
+                  onChange={handleConfigChange}
+                />
+              </div>
+            </div>
+
+            <div className="input-group" style={{ marginTop: '1.1rem', marginBottom: 0 }}>
+              <label htmlFor="description">프로그램 설명 / 장소 / 메모 (선택)</label>
+              <textarea
+                id="description"
+                name="description"
+                className="input-field"
+                placeholder="교육 일시, 장소, 대상자 등 내부 관리용 메모를 입력하세요."
+                value={currentConfig.description}
+                onChange={handleConfigChange}
+              />
+            </div>
+          </div>
+
+          {/* ── 섹션 2: 구글 설문 · 스프레드시트 연동 ── */}
+          <div className="form-section">
+            <div className="form-section-title">
+              <FileSpreadsheet size={18} /> 2. 구글 설문 · 스프레드시트 연동
+            </div>
+
+            <div className="input-group">
+              <label htmlFor="formUrl">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                  <Link2 size={14} /> 구글 설문지 신청 링크 (선택)
+                </span>
+              </label>
+              <input
+                type="url"
+                id="formUrl"
+                name="formUrl"
+                className="input-field"
+                placeholder="https://docs.google.com/forms/d/..."
+                value={currentConfig.formUrl}
+                onChange={handleConfigChange}
+              />
+              <small style={{ color: 'var(--text-muted)' }}>등록해두면 대시보드와 개별 관리 화면에서 신청 링크를 원클릭 복사·열기할 수 있습니다.</small>
+            </div>
+
+            <div className="input-group" style={{ marginBottom: 0 }}>
+              <label htmlFor="sheetUrl">구글 폼 응답 스프레드시트 URL <span style={{ color: '#DC2626' }}>*</span></label>
+              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <input
+                  type="url"
+                  id="sheetUrl"
+                  name="sheetUrl"
+                  className="input-field"
+                  style={{ flex: 1, minWidth: '240px' }}
+                  placeholder="https://docs.google.com/spreadsheets/d/..."
+                  value={currentConfig.sheetUrl}
+                  onChange={handleConfigChange}
+                  required
+                />
+                <button
+                  type="button"
+                  onClick={handleVerifySheet}
+                  disabled={verifying}
+                  className="btn btn-secondary"
+                >
+                  {verifying ? <><RefreshCw size={15} className="spin-icon" /> 확인 중...</> : '연결 확인'}
+                </button>
+              </div>
+              <small style={{ color: 'var(--text-muted)' }}>특정 탭(시트)을 지정하려면 브라우저 주소창의 <code>#gid=...</code> 포함 전체 URL을 붙여넣으세요.</small>
+
+              {sheetInfo && (
+                <div style={{
+                  marginTop: '0.7rem',
+                  padding: '0.8rem 0.95rem',
+                  borderRadius: '8px',
+                  fontSize: '0.84rem',
+                  background: sheetInfo.success ? '#ECFDF5' : '#FEF2F2',
+                  border: `1px solid ${sheetInfo.success ? '#A7F3D0' : '#FECACA'}`,
+                  color: sheetInfo.success ? '#065F46' : '#B91C1C',
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 700, marginBottom: sheetInfo.success ? '0.35rem' : 0 }}>
+                    {sheetInfo.success ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
+                    {sheetInfo.message}
+                  </div>
+                  {sheetInfo.success && sheetInfo.headers?.length > 0 && (
+                    <div style={{ fontSize: '0.79rem', color: '#047857' }}>
+                      감지된 설문 항목: {sheetInfo.headers.filter(Boolean).join(', ')}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* ── 섹션 3: 구글 챗 알람 설정 ── */}
+          <div className="form-section">
+            <div className="form-section-title">
+              <BellRing size={18} /> 3. 구글 챗 알람 설정
+            </div>
+
+            <div className="input-group">
+              <label htmlFor="chatWebhook">구글 챗 웹훅(Webhook) URL <span style={{ color: '#DC2626' }}>*</span></label>
+              <input
+                type="url"
+                id="chatWebhook"
+                name="chatWebhook"
+                className="input-field"
+                placeholder="https://chat.googleapis.com/v1/spaces/..."
+                value={currentConfig.chatWebhook}
+                onChange={handleConfigChange}
+                required
+              />
+              <small style={{ color: 'var(--text-muted)' }}>이 프로그램의 신규 신청자 알림을 수신할 구글 챗 스페이스 웹훅 주소입니다.</small>
+            </div>
+
+            <div className="input-group">
+              <label htmlFor="customMessage">알람 안내 문구 (선택)</label>
+              <input
+                type="text"
+                id="customMessage"
+                name="customMessage"
+                className="input-field"
+                placeholder="예: 신청 접수 확인 후 1일 이내 안내 문자를 발송해주세요."
+                value={currentConfig.customMessage}
+                onChange={handleConfigChange}
+              />
+            </div>
+
+            <div className="form-grid-2" style={{ marginBottom: '1rem' }}>
+              <div className="input-group" style={{ marginBottom: 0 }}>
+                <label htmlFor="startDate">모집/알람 시작일 (선택)</label>
+                <input
+                  type="date"
+                  id="startDate"
+                  name="startDate"
+                  className="input-field"
+                  value={currentConfig.startDate}
+                  onChange={handleConfigChange}
+                />
+              </div>
+              <div className="input-group" style={{ marginBottom: 0 }}>
+                <label htmlFor="endDate">모집/알람 종료일 (선택)</label>
+                <input
+                  type="date"
+                  id="endDate"
+                  name="endDate"
+                  className="input-field"
+                  value={currentConfig.endDate}
+                  onChange={handleConfigChange}
+                />
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+              <label style={{
+                display: 'flex', alignItems: 'flex-start', gap: '0.75rem', padding: '0.9rem 1rem',
+                background: 'rgba(255,255,255,0.7)', borderRadius: '10px', border: '1px solid var(--border-subtle)', cursor: 'pointer'
+              }}>
+                <input
+                  type="checkbox"
+                  name="weekdaysOnly"
+                  checked={currentConfig.weekdaysOnly}
+                  onChange={handleConfigChange}
+                  style={{ width: '18px', height: '18px', marginTop: '2px', cursor: 'pointer' }}
+                />
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.94rem', color: 'var(--text-main)' }}>평일(월~금)에만 알람 받기</div>
+                  <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
+                    주말(토·일) 접수 건은 월요일 오전 9시에 누락 없이 일괄 발송됩니다.
+                  </div>
+                </div>
+              </label>
+
+              <label style={{
+                display: 'flex', alignItems: 'flex-start', gap: '0.75rem', padding: '0.9rem 1rem',
+                background: 'rgba(255,255,255,0.7)', borderRadius: '10px', border: '1px solid var(--border-subtle)', cursor: 'pointer'
+              }}>
+                <input
+                  type="checkbox"
+                  name="isActive"
+                  checked={currentConfig.isActive}
+                  onChange={handleConfigChange}
+                  style={{ width: '18px', height: '18px', marginTop: '2px', cursor: 'pointer' }}
+                />
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.94rem', color: 'var(--text-main)' }}>알람 즉시 활성화</div>
+                  <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
+                    체크 해제 시 프로그램은 저장되지만 알림 발송은 일시정지 상태로 유지됩니다.
+                  </div>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          {/* ── 구글 챗 메시지 미리보기 ── */}
+          <div className="form-section">
+            <div className="form-section-title" style={{ color: '#0F766E' }}>
+              <MessageSquare size={18} /> 구글 챗 알림 미리보기
+            </div>
+            <div className="chat-preview">{previewText}</div>
+          </div>
+
+          {/* ── 하단 버튼 ── */}
+          <div style={{ display: 'flex', gap: '0.85rem', marginTop: '0.5rem' }}>
+            <button type="button" onClick={() => navigate(returnTo)} className="btn btn-secondary" style={{ flex: 1, padding: '0.85rem' }}>
+              취소
+            </button>
+            <button type="submit" className="btn" style={{ flex: 2, padding: '0.85rem' }} disabled={saving}>
+              {saving ? <RefreshCw className="spin-icon" size={18} /> : <Save size={18} />}
+              {saving ? '저장 중...' : currentConfig.configId ? '변경사항 저장' : '프로그램 생성 및 알람 활성화'}
+            </button>
+          </div>
+        </form>
       </section>
-
-      <style>{`
-        .animate-spin {
-          animation: spin 1s linear infinite;
-        }
-        @keyframes spin {
-          from { transform: rotate(0deg); }
-          to { transform: rotate(360deg); }
-        }
-        @media (max-width: 600px) {
-          div[style*="gridTemplateColumns"] { grid-template-columns: 1fr !important; }
-        }
-      `}</style>
     </div>
   );
 }

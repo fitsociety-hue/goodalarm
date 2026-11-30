@@ -1,52 +1,124 @@
-import { useState, useEffect, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { getConfigApi, deleteConfigApi, getLogsApi, testWebhookApi, checkGasVersionApi,
-         getBaseUrl, setBaseUrl, GAS_REQUIRED_VERSION } from '../services/api';
-import { LogOut, RefreshCw, Bell, Settings, Activity, Plus, Edit2, Trash2,
-         Calendar, Zap, Wifi, AlertTriangle, Check, Clock } from 'lucide-react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useNavigate, useLocation } from 'react-router-dom';
+import {
+  getConfigApi, deleteConfigApi, toggleConfigStatusApi, getLogsApi, testWebhookApi,
+  checkGasVersionApi, getBaseUrl, setBaseUrl, GAS_REQUIRED_VERSION,
+} from '../services/api';
+import {
+  PROGRAM_CATEGORIES, getCategoryMeta, getProgramStatus, getCapacityPercentage,
+  formatPeriodLabel, getTodayKst,
+} from '../utils/programHelpers';
+import {
+  LogOut, RefreshCw, Bell, Activity, Plus, Edit2, Trash2, Calendar, Zap, Wifi,
+  AlertTriangle, Check, Clock, Search, FolderKanban, Users, Play, Pause,
+  ArrowRight, Link2, CheckCircle2, UserCheck,
+} from 'lucide-react';
 
 export default function Dashboard() {
-  const [user, setUser]       = useState(null);
+  const [user, setUser] = useState(null);
   const [configs, setConfigs] = useState([]);
-  const [logs, setLogs]       = useState([]);
+  const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState({ type: '', text: '' });
+
   const [testLoading, setTestLoading] = useState({});
+  const [toggleLoading, setToggleLoading] = useState({});
+
   const [gasOutdated, setGasOutdated] = useState(false);
+  const [gasVersion, setGasVersion] = useState(null);
   const [gasUrlInput, setGasUrlInput] = useState('');
-  const [urlSaved, setUrlSaved]       = useState(false);
-  const [configTab, setConfigTab]     = useState('active');
+  const [urlSaved, setUrlSaved] = useState(false);
+
+  // 프로그램 필터링 상태
+  const [statusTab, setStatusTab] = useState('active'); // active | paused | expired | all
+  const [categoryFilter, setCategoryFilter] = useState('전체');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // 로그 필터링 상태
+  const [logFilter, setLogFilter] = useState('all'); // all | success | error
   const [lastRefresh, setLastRefresh] = useState(null);
 
+  // 삭제 모달
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
-  const [targetToDelete, setTargetToDelete]       = useState(null);
+  const [targetToDelete, setTargetToDelete] = useState(null);
 
   const autoRefreshTimer = useRef(null);
+  const toastTimer = useRef(null);
   const navigate = useNavigate();
+  const location = useLocation();
+
+  const showMessage = useCallback((type, text) => {
+    setMessage({ type, text });
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setMessage({ type: '', text: '' }), 6000);
+  }, []);
+
+  const checkGasVersion = useCallback(async () => {
+    try {
+      const res = await checkGasVersionApi();
+      const ver = res?.version || null;
+      setGasVersion(ver);
+      setGasOutdated(!ver || ver < GAS_REQUIRED_VERSION);
+    } catch {
+      setGasVersion(null);
+      setGasOutdated(true);
+    }
+  }, []);
+
+  const loadData = useCallback(async (userId) => {
+    setLoading(true);
+    try {
+      const [configRes, logsRes] = await Promise.all([getConfigApi(userId), getLogsApi(userId)]);
+      if (configRes?.success) setConfigs(configRes.configs || []);
+      if (logsRes?.success) setLogs(logsRes.logs || []);
+      setLastRefresh(new Date());
+    } catch {
+      showMessage('error', '데이터를 불러오는데 실패했습니다.');
+    } finally {
+      setLoading(false);
+    }
+  }, [showMessage]);
+
+  const loadLogs = useCallback(async (userId) => {
+    try {
+      const res = await getLogsApi(userId);
+      if (res?.success) {
+        setLogs(res.logs || []);
+        setLastRefresh(new Date());
+      }
+    } catch {
+      /* silent refresh */
+    }
+  }, []);
 
   useEffect(() => {
     const userData = localStorage.getItem('goodalarm_user');
-    if (!userData) { navigate('/'); return; }
+    if (!userData) {
+      navigate('/');
+      return;
+    }
     const parsed = JSON.parse(userData);
     setUser(parsed);
     setGasUrlInput(getBaseUrl());
     loadData(parsed.userId);
     checkGasVersion();
 
-    // ★ 60초마다 로그 자동 새로고침
     autoRefreshTimer.current = setInterval(() => {
       loadLogs(parsed.userId);
     }, 60 * 1000);
 
-    return () => { if (autoRefreshTimer.current) clearInterval(autoRefreshTimer.current); };
-  }, [navigate]);
+    return () => {
+      if (autoRefreshTimer.current) clearInterval(autoRefreshTimer.current);
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    };
+  }, [navigate, loadData, loadLogs, checkGasVersion]);
 
-  const checkGasVersion = async () => {
-    try {
-      const res = await checkGasVersionApi();
-      setGasOutdated(!res || !res.version || res.version < GAS_REQUIRED_VERSION);
-    } catch { setGasOutdated(true); }
-  };
+  useEffect(() => {
+    if (location.state?.toast) {
+      showMessage(location.state.toast.type || 'success', location.state.toast.text);
+      navigate(location.pathname, { replace: true, state: null });
+    }
+  }, [location.pathname, location.state, navigate, showMessage]);
 
   const saveGasUrl = async () => {
     if (!gasUrlInput.trim().includes('script.google.com')) {
@@ -56,127 +128,210 @@ export default function Dashboard() {
     setBaseUrl(gasUrlInput.trim());
     setUrlSaved(true);
     showMessage('success', '✅ URL이 저장되었습니다. GAS 버전을 다시 확인합니다...');
-    setTimeout(async () => { await checkGasVersion(); setUrlSaved(false); }, 1500);
+    await checkGasVersion();
+    if (user) await loadData(user.userId);
+    setTimeout(() => setUrlSaved(false), 2000);
   };
 
-  const loadData = async (userId) => {
-    setLoading(true);
-    try {
-      const [configRes, logsRes] = await Promise.all([getConfigApi(userId), getLogsApi(userId)]);
-      if (configRes?.success) setConfigs(configRes.configs || []);
-      if (logsRes?.success)   setLogs(logsRes.logs || []);
-      setLastRefresh(new Date());
-    } catch { showMessage('error', '데이터를 불러오는데 실패했습니다.'); }
-    finally { setLoading(false); }
-  };
-
-  const loadLogs = async (userId) => {
-    try {
-      const res = await getLogsApi(userId);
-      if (res?.success) { setLogs(res.logs || []); setLastRefresh(new Date()); }
-    } catch { /* silent */ }
-  };
-
-  const showMessage = (type, text) => {
-    setMessage({ type, text });
-    setTimeout(() => setMessage({ type: '', text: '' }), 7000);
-  };
-
-  const formatDateLabel = (dateStr) => {
-    if (!dateStr) return '';
-    if (typeof dateStr === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr;
-    try {
-      const d = new Date(dateStr);
-      if (isNaN(d.getTime())) return dateStr;
-      return new Date(d.getTime() + 9 * 60 * 60 * 1000).toISOString().split('T')[0];
-    } catch { return dateStr; }
-  };
-
-  /* ─── 웹훅 테스트 ─── */
   const handleTestWebhook = async (conf) => {
-    setTestLoading(prev => ({ ...prev, [conf.configId]: true }));
+    setTestLoading((prev) => ({ ...prev, [conf.configId]: true }));
     try {
       const res = await testWebhookApi(user.userId, conf.configId);
       if (!res || (typeof res === 'object' && Object.keys(res).length === 0)) {
         setGasOutdated(true);
-        showMessage('error', '⚠️ GAS 구버전! 아래 안내에서 새 배포를 진행해주세요.');
+        showMessage('error', '⚠️ GAS 구버전입니다. 상단 안내를 참고하여 v6.0으로 배포해주세요.');
       } else {
         showMessage(res?.success ? 'success' : 'error', res?.message || '오류 발생');
-        if (res?.success) loadData(user.userId);
+        if (res?.success) loadLogs(user.userId);
       }
-    } catch { showMessage('error', '서버 통신 오류'); }
-    finally { setTestLoading(prev => ({ ...prev, [conf.configId]: false })); }
+    } catch {
+      showMessage('error', '서버 통신 오류');
+    } finally {
+      setTestLoading((prev) => ({ ...prev, [conf.configId]: false }));
+    }
   };
 
-  const requestDeleteConfig = (conf) => { setTargetToDelete(conf); setIsDeleteModalOpen(true); };
+  const handleToggleStatus = async (conf) => {
+    const nextActive = conf.isActive === false;
+    setToggleLoading((prev) => ({ ...prev, [conf.configId]: true }));
+    try {
+      const res = await toggleConfigStatusApi(user.userId, conf.configId, nextActive);
+      if (res?.success) {
+        setConfigs((prev) =>
+          prev.map((item) => (item.configId === conf.configId ? { ...item, isActive: nextActive } : item))
+        );
+        showMessage('success', res.message);
+        loadLogs(user.userId);
+      } else {
+        showMessage('error', res?.message || '상태 변경 실패 (GAS v6.0 업데이트가 필요할 수 있습니다)');
+      }
+    } catch {
+      showMessage('error', '서버 통신 오류');
+    } finally {
+      setToggleLoading((prev) => ({ ...prev, [conf.configId]: false }));
+    }
+  };
+
+  const handleCopyFormLink = async (formUrl) => {
+    try {
+      await navigator.clipboard.writeText(formUrl);
+      showMessage('success', '구글 설문 신청 링크가 클립보드에 복사되었습니다.');
+    } catch {
+      showMessage('error', '링크 복사에 실패했습니다.');
+    }
+  };
+
+  const requestDeleteConfig = (conf) => {
+    setTargetToDelete(conf);
+    setIsDeleteModalOpen(true);
+  };
 
   const deleteConfig = async () => {
     if (!targetToDelete || !user) return;
-    setIsDeleteModalOpen(false); setLoading(true);
+    setIsDeleteModalOpen(false);
+    setLoading(true);
     try {
       const res = await deleteConfigApi(user.userId, targetToDelete.configId);
       showMessage(res?.success ? 'success' : 'error', res?.message || '삭제 실패');
       if (res?.success) loadData(user.userId);
-    } catch { showMessage('error', '서버 통신 오류'); }
-    finally { setLoading(false); }
+    } catch {
+      showMessage('error', '서버 통신 오류');
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const logout = () => { localStorage.removeItem('goodalarm_user'); navigate('/'); };
+  const logout = () => {
+    localStorage.removeItem('goodalarm_user');
+    navigate('/');
+  };
+
+  const todayStr = getTodayKst();
+
+  const stats = useMemo(() => {
+    let activeCount = 0;
+    let pausedCount = 0;
+    let expiredCount = 0;
+    let totalApplicants = 0;
+
+    configs.forEach((conf) => {
+      const st = getProgramStatus(conf, todayStr);
+      if (st.key === 'paused') pausedCount++;
+      else if (st.key === 'expired') expiredCount++;
+      else activeCount++;
+      totalApplicants += Number(conf.applicantCount ?? Math.max(0, (conf.lastCheckedRow || 0) - 1));
+    });
+
+    const successLogs = logs.filter((l) => l.message.includes('성공')).length;
+    const errorLogs = logs.filter((l) => l.message.includes('실패') || l.message.includes('오류')).length;
+
+    return {
+      totalPrograms: configs.length,
+      activeCount,
+      pausedCount,
+      expiredCount,
+      totalApplicants,
+      successLogs,
+      errorLogs,
+    };
+  }, [configs, logs, todayStr]);
+
+  const filteredConfigs = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return configs.filter((conf) => {
+      const st = getProgramStatus(conf, todayStr);
+      if (statusTab === 'active' && (st.key === 'paused' || st.key === 'expired')) return false;
+      if (statusTab === 'paused' && st.key !== 'paused') return false;
+      if (statusTab === 'expired' && st.key !== 'expired') return false;
+
+      const cat = conf.category || '프로그램';
+      if (categoryFilter !== '전체' && cat !== categoryFilter) return false;
+
+      if (q) {
+        const haystack = `${conf.name || ''} ${conf.manager || ''} ${conf.description || ''} ${cat}`.toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [configs, statusTab, categoryFilter, searchQuery, todayStr]);
+
+  const filteredLogs = useMemo(() => {
+    return logs.filter((log) => {
+      if (logFilter === 'success') return log.message.includes('성공');
+      if (logFilter === 'error') return log.message.includes('실패') || log.message.includes('오류');
+      return true;
+    });
+  }, [logs, logFilter]);
+
   if (!user) return null;
 
-  const todayStr = new Date(new Date().getTime() + 9 * 60 * 60 * 1000).toISOString().split('T')[0];
-
   return (
-    <div className="container animate-fade-in" style={{ padding: '2rem' }}>
+    <div className="container animate-fade-in">
+      {/* ── 토스트 메시지 ── */}
+      {message.text && (
+        <div className={`toast-banner ${message.type === 'error' ? 'toast-error' : 'toast-success'}`}>
+          {message.text}
+        </div>
+      )}
 
       {/* ── 헤더 ── */}
-      <header className="glass-panel" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem', padding: '1.5rem 2rem' }}>
+      <header className="glass-panel" style={{
+        display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center',
+        gap: '1rem', marginBottom: '1.5rem', padding: '1.25rem 1.75rem'
+      }}>
         <div>
-          <h1 style={{ fontSize: '1.5rem', margin: 0, color: 'var(--primary)' }}>Good Alarm 통합관리</h1>
-          <p style={{ margin: 0 }}>환영합니다, {user.team} {user.name}님</p>
+          <h1 style={{ fontSize: '1.45rem', margin: 0, color: 'var(--primary)' }}>Good Alarm · 프로그램 통합 관리</h1>
+          <p style={{ margin: '0.2rem 0 0', fontSize: '0.9rem' }}>
+            환영합니다, <strong>{user.team} {user.name}</strong>님 · 교육/프로그램/행사별 신청자 및 구글 챗 알람을 관리하세요.
+          </p>
         </div>
-        <button onClick={logout} className="btn btn-secondary"><LogOut size={18} /> 로그아웃</button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+          <button onClick={() => navigate('/config')} className="btn">
+            <Plus size={17} /> 새 프로그램 만들기
+          </button>
+          <button onClick={logout} className="btn btn-secondary">
+            <LogOut size={16} /> 로그아웃
+          </button>
+        </div>
       </header>
 
-      {/* ── GAS 배포 안내 배너 ── */}
+      {/* ── GAS v6.0 배포 안내 배너 ── */}
       {gasOutdated && (
         <div style={{
           background: 'linear-gradient(135deg, #FEF3C7, #FDE68A)',
-          border: '2px solid #F59E0B', borderRadius: '12px',
+          border: '2px solid #F59E0B', borderRadius: '14px',
           padding: '1.25rem 1.5rem', marginBottom: '1.5rem',
         }}>
-          <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'flex-start', marginBottom: '1rem' }}>
+          <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'flex-start', marginBottom: '0.9rem' }}>
             <AlertTriangle size={24} color="#B45309" style={{ flexShrink: 0, marginTop: '2px' }} />
             <div style={{ flex: 1 }}>
-              <strong style={{ color: '#92400E', fontSize: '1rem', display: 'block', marginBottom: '0.5rem' }}>
-                ⚠️ GAS v5.6 배포가 필요합니다
+              <strong style={{ color: '#92400E', fontSize: '1rem', display: 'block', marginBottom: '0.4rem' }}>
+                ⚠️ GAS v{(GAS_REQUIRED_VERSION / 10).toFixed(1)} 업데이트 배포가 필요합니다
+                {gasVersion ? ` (현재 연결: v${(gasVersion / 10).toFixed(1)})` : ''}
               </strong>
-              <div style={{ color: '#78350F', fontSize: '0.875rem', lineHeight: '1.9' }}>
-                <div>① <strong>GAS 편집기</strong>에 Code.gs 전체 붙여넣기 → <kbd style={{background:'#FDE68A', padding:'1px 6px', borderRadius:'3px', fontFamily:'monospace'}}>Ctrl+S</kbd> 저장</div>
-                <div>② <strong>배포 → 배포관리 → ✏️ → 새 버전 → 배포</strong> 후 URL 복사</div>
-                <div>③ GAS 에디터에서 <kbd style={{background:'#FDE68A', padding:'1px 6px', borderRadius:'3px', fontFamily:'monospace'}}>reinstallAllTriggers</kbd> 함수 직접 실행 (필수!)</div>
-                <div>④ 아래에 새 배포 URL 붙여넣기 → 저장</div>
+              <div style={{ color: '#78350F', fontSize: '0.86rem', lineHeight: '1.85' }}>
+                <div>① <strong>GAS 편집기</strong>에 최신 <code>gas_backend/Code.gs</code> 전체 붙여넣기 → <kbd style={{ background: '#FDE68A', padding: '1px 6px', borderRadius: '3px', fontFamily: 'monospace' }}>Ctrl+S</kbd> 저장</div>
+                <div>② <strong>배포 → 배포 관리 → ✏️ → 새 버전 → 배포</strong> 후 웹 앱 URL 복사</div>
+                <div>③ GAS 에디터에서 <kbd style={{ background: '#FDE68A', padding: '1px 6px', borderRadius: '3px', fontFamily: 'monospace' }}>reinstallAllTriggers</kbd> 함수 1회 실행 (스키마 자동 확장 + 트리거 재설치)</div>
+                <div>④ 아래에 새 배포 URL 붙여넣기 → 저장 후 재확인</div>
               </div>
             </div>
-            <button onClick={() => setGasOutdated(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#92400E', fontSize: '1.3rem' }}>✕</button>
+            <button onClick={() => setGasOutdated(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#92400E', fontSize: '1.25rem' }} aria-label="닫기">✕</button>
           </div>
-          <div style={{ background: 'rgba(255,255,255,0.7)', borderRadius: '8px', padding: '1rem' }}>
-            <label style={{ display: 'block', fontWeight: 'bold', color: '#92400E', fontSize: '0.875rem', marginBottom: '0.5rem' }}>
+          <div style={{ background: 'rgba(255,255,255,0.75)', borderRadius: '10px', padding: '0.9rem' }}>
+            <label style={{ display: 'block', fontWeight: 700, color: '#92400E', fontSize: '0.85rem', marginBottom: '0.45rem' }}>
               ④ 새 GAS 배포 URL 입력
             </label>
-            <div style={{ display: 'flex', gap: '0.5rem' }}>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
               <input
-                type="text" value={gasUrlInput}
-                onChange={e => { setGasUrlInput(e.target.value); setUrlSaved(false); }}
+                type="text"
+                value={gasUrlInput}
+                onChange={(e) => { setGasUrlInput(e.target.value); setUrlSaved(false); }}
                 placeholder="https://script.google.com/macros/s/.../exec"
                 className="input-field"
-                style={{ flex: 1, fontSize: '0.82rem', marginBottom: 0, padding: '0.6rem 0.75rem' }}
+                style={{ flex: 1, minWidth: '220px', fontSize: '0.82rem', padding: '0.55rem 0.75rem' }}
               />
-              <button onClick={saveGasUrl} className="btn" style={{
-                flexShrink: 0, padding: '0.6rem 1.25rem',
-                background: urlSaved ? '#10B981' : '#D97706',
-                display: 'flex', alignItems: 'center', gap: '0.3rem', fontSize: '0.85rem', fontWeight: 'bold'
-              }}>
+              <button onClick={saveGasUrl} className="btn" style={{ background: urlSaved ? '#059669' : '#D97706' }}>
                 {urlSaved ? <><Check size={15} /> 저장됨!</> : '저장 후 재확인'}
               </button>
             </div>
@@ -184,180 +339,371 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* ── 토스트 메시지 ── */}
-      {message.text && (
-        <div style={{
-          position: 'fixed', top: '20px', left: '50%', transform: 'translateX(-50%)', zIndex: 9999,
-          padding: '1rem 2rem', borderRadius: '8px', maxWidth: '90vw', textAlign: 'center',
-          background: message.type === 'error' ? '#FEE2E2' : '#D1FAE5',
-          color: message.type === 'error' ? '#B91C1C' : '#065F46',
-          boxShadow: 'var(--shadow-md)', fontWeight: 'bold'
-        }}>
-          {message.text}
+      {/* ── KPI 요약 카드 ── */}
+      <section className="kpi-grid">
+        <div className="kpi-card">
+          <div className="kpi-icon" style={{ background: '#EEF2FF', color: '#4F46E5' }}>
+            <FolderKanban size={22} />
+          </div>
+          <div>
+            <div className="kpi-value">{stats.totalPrograms}</div>
+            <div className="kpi-label">전체 프로그램</div>
+          </div>
         </div>
-      )}
-
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '2rem' }}>
-
-        {/* ── 알람 설정 목록 ── */}
-        <section className="glass-panel" style={{ display: 'flex', flexDirection: 'column', maxHeight: '680px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1rem' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <Settings color="var(--primary)" />
-              <h2 style={{ margin: 0 }}>알람 설정 목록</h2>
+        <div className="kpi-card">
+          <div className="kpi-icon" style={{ background: '#ECFDF5', color: '#059669' }}>
+            <Zap size={22} />
+          </div>
+          <div>
+            <div className="kpi-value">{stats.activeCount}</div>
+            <div className="kpi-label">운영 중 · 알람 활성</div>
+          </div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-icon" style={{ background: '#FFF7ED', color: '#EA580C' }}>
+            <Users size={22} />
+          </div>
+          <div>
+            <div className="kpi-value">{stats.totalApplicants.toLocaleString()}명</div>
+            <div className="kpi-label">누적 신청자 수</div>
+          </div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-icon" style={{ background: stats.errorLogs > 0 ? '#FEF2F2' : '#F0FDF4', color: stats.errorLogs > 0 ? '#DC2626' : '#16A34A' }}>
+            <CheckCircle2 size={22} />
+          </div>
+          <div>
+            <div className="kpi-value">
+              {stats.successLogs}
+              {stats.errorLogs > 0 && (
+                <span style={{ fontSize: '0.9rem', color: '#DC2626', marginLeft: '0.35rem' }}>
+                  (오류 {stats.errorLogs})
+                </span>
+              )}
             </div>
-            <button onClick={() => navigate('/config')} className="btn" style={{ padding: '0.5rem 1rem', display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
-              <Plus size={16} /> 추가하기
+            <div className="kpi-label">최근 알람 발송 성공</div>
+          </div>
+        </div>
+      </section>
+
+      {/* ── 메인 2컬럼 그리드 ── */}
+      <div className="dashboard-grid">
+        {/* ── 좌측: 프로그램 / 교육 / 행사 목록 ── */}
+        <section className="glass-panel" style={{ display: 'flex', flexDirection: 'column', minHeight: '620px' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', marginBottom: '1rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <FolderKanban color="var(--primary)" size={22} />
+              <h2 style={{ margin: 0 }}>교육 · 프로그램 · 행사 목록</h2>
+            </div>
+            <button onClick={() => navigate('/config')} className="btn btn-sm">
+              <Plus size={15} /> 프로그램 생성
             </button>
           </div>
 
-          {/* 탭 */}
-          <div style={{ display: 'flex', gap: '1rem', borderBottom: '1px solid var(--surface-border)', marginBottom: '1rem', paddingBottom: '0.5rem' }}>
-            {[['active', '진행 중'], ['expired', '만료됨']].map(([key, label]) => (
-              <button key={key} onClick={() => setConfigTab(key)} style={{
-                background: 'none', border: 'none', padding: '0.5rem 1rem', cursor: 'pointer',
-                fontWeight: configTab === key ? 'bold' : 'normal',
-                color: configTab === key ? (key === 'active' ? 'var(--primary)' : '#B91C1C') : 'var(--text-muted)',
-                borderBottom: configTab === key ? `2px solid ${key === 'active' ? 'var(--primary)' : '#B91C1C'}` : 'none'
-              }}>{label}</button>
+          {/* 검색 & 카테고리 필터 */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.7rem', marginBottom: '0.9rem' }}>
+            <div style={{ position: 'relative' }}>
+              <Search size={16} color="var(--text-muted)" style={{ position: 'absolute', left: '0.85rem', top: '50%', transform: 'translateY(-50%)' }} />
+              <input
+                type="text"
+                className="input-field"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="프로그램명, 담당자, 설명으로 검색..."
+                style={{ paddingLeft: '2.4rem', paddingTop: '0.58rem', paddingBottom: '0.58rem', fontSize: '0.88rem' }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+              {['전체', ...PROGRAM_CATEGORIES.map((c) => c.id)].map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setCategoryFilter(cat)}
+                  className={`filter-chip ${categoryFilter === cat ? 'active' : ''}`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* 상태 탭 */}
+          <div className="tab-bar">
+            {[
+              { key: 'active', label: '운영 중', count: stats.activeCount },
+              { key: 'paused', label: '일시정지', count: stats.pausedCount },
+              { key: 'expired', label: '기간만료', count: stats.expiredCount },
+              { key: 'all', label: '전체', count: stats.totalPrograms },
+            ].map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setStatusTab(tab.key)}
+                className={`tab-btn ${statusTab === tab.key ? 'active' : ''}`}
+              >
+                {tab.label}
+                <span className="tab-count">{tab.count}</span>
+              </button>
             ))}
           </div>
 
-          <div style={{ flex: 1, overflowY: 'auto', paddingRight: '0.5rem' }}>
-            {(() => {
-              const displayConfigs = configs.filter(conf => {
-                const isExpired = conf.endDate && conf.endDate < todayStr;
-                return configTab === 'active' ? !isExpired : isExpired;
-              });
+          {/* 프로그램 카드 리스트 */}
+          <div style={{ flex: 1, overflowY: 'auto', maxHeight: '640px', paddingRight: '0.25rem' }}>
+            {loading && configs.length === 0 ? (
+              <div style={{ textAlign: 'center', padding: '3.5rem 1rem', color: 'var(--text-muted)' }}>
+                <RefreshCw size={28} className="spin-icon" style={{ marginBottom: '0.75rem', opacity: 0.6 }} />
+                <p>프로그램 목록을 불러오는 중...</p>
+              </div>
+            ) : filteredConfigs.length === 0 ? (
+              <div style={{ textAlign: 'center', padding: '3.5rem 1rem', color: 'var(--text-muted)' }}>
+                <FolderKanban size={44} style={{ opacity: 0.2, marginBottom: '0.75rem' }} />
+                <p style={{ marginBottom: '1rem' }}>
+                  {configs.length === 0
+                    ? '아직 생성된 교육·프로그램이 없습니다. 첫 프로그램을 만들어보세요!'
+                    : '선택한 조건에 해당하는 프로그램이 없습니다.'}
+                </p>
+                {configs.length === 0 && (
+                  <button onClick={() => navigate('/config')} className="btn btn-sm">
+                    <Plus size={15} /> 새 프로그램 만들기
+                  </button>
+                )}
+              </div>
+            ) : (
+              <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+                {filteredConfigs.map((conf) => {
+                  const catMeta = getCategoryMeta(conf.category);
+                  const statusMeta = getProgramStatus(conf, todayStr);
+                  const applicantCount = Number(conf.applicantCount ?? Math.max(0, (conf.lastCheckedRow || 0) - 1));
+                  const capacity = Number(conf.capacity) || 0;
+                  const pct = getCapacityPercentage(applicantCount, capacity);
+                  const barColor = pct >= 100 ? '#DC2626' : pct >= 80 ? '#D97706' : '#4F46E5';
+                  const isMuted = statusMeta.key === 'expired' || statusMeta.key === 'paused';
 
-              if (displayConfigs.length === 0) return (
-                <div style={{ textAlign: 'center', marginTop: '3rem', color: 'var(--text-muted)' }}>
-                  <p>{configTab === 'active' ? '등록된 진행 중 알람이 없습니다.' : '만료된 알람 설정이 없습니다.'}</p>
-                </div>
-              );
+                  return (
+                    <li key={conf.configId} className={`program-card ${isMuted ? 'muted' : ''}`}>
+                      {/* 상단 배지 + 수정/삭제 */}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.75rem', marginBottom: '0.6rem' }}>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', alignItems: 'center' }}>
+                          <span className="pill" style={{ background: catMeta.bg, color: catMeta.color, borderColor: catMeta.border }}>
+                            {catMeta.label}
+                          </span>
+                          <span className="pill" style={{ background: statusMeta.bg, color: statusMeta.color, borderColor: statusMeta.border }}>
+                            {statusMeta.label}
+                          </span>
+                          {conf.pendingCount > 0 && (
+                            <span className="pill" style={{ background: '#FEF3C7', color: '#B45309', borderColor: '#FCD34D' }}>
+                              미발송 {conf.pendingCount}건
+                            </span>
+                          )}
+                          {conf.sheetError && (
+                            <span className="pill" style={{ background: '#FEE2E2', color: '#B91C1C', borderColor: '#FECACA' }} title={conf.sheetError}>
+                              시트 확인 필요
+                            </span>
+                          )}
+                        </div>
 
-              return (
-                <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                  {displayConfigs.map(conf => (
-                    <li key={conf.configId} style={{
-                      padding: '1.25rem',
-                      background: 'rgba(255,255,255,0.7)',
-                      border: '1px solid var(--surface-border)',
-                      borderRadius: '10px',
-                      opacity: configTab === 'expired' ? 0.7 : 1
-                    }}>
-                      {/* 설정 이름 + 수정/삭제 */}
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.75rem' }}>
-                        <h3 style={{ margin: 0, color: 'var(--text-main)', fontSize: '1.05rem' }}>{conf.name}</h3>
-                        <div style={{ display: 'flex', gap: '0.4rem', flexShrink: 0 }}>
-                          <button onClick={() => navigate('/config', { state: { config: conf } })} className="btn btn-secondary" style={{ padding: '0.4rem' }} title="수정">
-                            <Edit2 size={15} color="var(--primary)" />
+                        <div style={{ display: 'flex', gap: '0.35rem', flexShrink: 0 }}>
+                          <button
+                            onClick={() => navigate('/config', { state: { config: conf } })}
+                            className="btn btn-secondary btn-icon"
+                            title="설정 수정"
+                          >
+                            <Edit2 size={14} color="var(--primary)" />
                           </button>
-                          <button onClick={() => requestDeleteConfig(conf)} className="btn btn-secondary" style={{ padding: '0.4rem' }} title="삭제">
-                            <Trash2 size={15} color="#B91C1C" />
+                          <button
+                            onClick={() => requestDeleteConfig(conf)}
+                            className="btn btn-secondary btn-icon"
+                            title="삭제"
+                          >
+                            <Trash2 size={14} color="#DC2626" />
                           </button>
                         </div>
                       </div>
 
-                      {/* 설정 세부 */}
-                      <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: '0.25rem', marginBottom: '0.9rem' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                          <Calendar size={13} />
-                          <span>기간: {conf.startDate && conf.endDate
-                            ? `${formatDateLabel(conf.startDate)} ~ ${formatDateLabel(conf.endDate)}`
-                            : conf.startDate ? `${formatDateLabel(conf.startDate)} 부터`
-                            : conf.endDate   ? `${formatDateLabel(conf.endDate)} 까지`
-                            : '상시 운영'}</span>
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                          <Bell size={13} />
-                          <span>알람 범위: {conf.weekdaysOnly ? '평일 전용' : '상시 (주야/휴일 무관)'}</span>
-                        </div>
-                        {/* ★ 즉시알람 상태 배지 */}
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', marginTop: '0.15rem' }}>
-                          <Zap size={13} color="#10B981" />
-                          <span style={{ color: '#065F46', fontWeight: 600 }}>⚡ 즉시 알람 활성화 (폼 제출 즉시 + 1분 폴링 백업)</span>
-                        </div>
-                      </div>
-
-                      {/* ★ 웹훅 테스트 버튼만 유지 */}
-                      <button
-                        id={`test-webhook-${conf.configId}`}
-                        onClick={() => handleTestWebhook(conf)}
-                        disabled={!!testLoading[conf.configId]}
-                        className="btn btn-secondary"
-                        style={{ width: '100%', fontSize: '0.85rem', padding: '0.55rem 1rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.4rem', marginTop: '0.8rem' }}
+                      {/* 제목 + 설명 */}
+                      <div
+                        onClick={() => navigate(`/program/${conf.configId}`, { state: { config: conf } })}
+                        style={{ cursor: 'pointer', marginBottom: '0.7rem' }}
                       >
-                        {testLoading[conf.configId]
-                          ? <><RefreshCw size={14} className="spin-icon" /> 발송 중...</>
-                          : <><Wifi size={14} /> 웹훅 연결 테스트</>}
-                      </button>
+                        <h3 style={{ fontSize: '1.08rem', fontWeight: 700, color: 'var(--text-main)', marginBottom: '0.25rem' }}>
+                          {conf.name}
+                        </h3>
+                        {conf.description && (
+                          <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', margin: 0, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                            {conf.description}
+                          </p>
+                        )}
+                      </div>
+
+                      {/* 신청 현황 & 정원 프로그레스바 */}
+                      <div style={{
+                        background: '#F8FAFC', border: '1px solid #E2E8F0',
+                        borderRadius: '10px', padding: '0.65rem 0.85rem', marginBottom: '0.75rem'
+                      }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.82rem', marginBottom: capacity > 0 ? '0.4rem' : 0 }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontWeight: 600, color: 'var(--text-secondary)' }}>
+                            <Users size={14} color="var(--primary)" />
+                            신청 현황
+                          </span>
+                          <span style={{ fontWeight: 700, color: capacity > 0 && applicantCount >= capacity ? '#DC2626' : 'var(--text-main)' }}>
+                            {capacity > 0
+                              ? `${applicantCount} / ${capacity}명 (${pct}%)`
+                              : `${applicantCount}명 신청 · 정원 무제한`}
+                          </span>
+                        </div>
+                        {capacity > 0 && (
+                          <div className="progress-track">
+                            <div className="progress-fill" style={{ width: `${pct}%`, background: barColor }} />
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 메타 정보 */}
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.55rem 1.1rem', fontSize: '0.8rem', color: 'var(--text-muted)', marginBottom: '0.85rem' }}>
+                        {conf.manager && (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                            <UserCheck size={13} /> 담당: {conf.manager}
+                          </span>
+                        )}
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                          <Calendar size={13} /> {formatPeriodLabel(conf.startDate, conf.endDate)}
+                        </span>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+                          <Bell size={13} /> {conf.weekdaysOnly ? '평일 전용 (월 9시 취합)' : '상시 알림'}
+                        </span>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', color: conf.isActive !== false ? '#059669' : '#B45309', fontWeight: 600 }}>
+                          <Zap size={13} /> {conf.isActive !== false ? '즉시 알람 + 1분 폴링' : '알람 일시정지됨'}
+                        </span>
+                      </div>
+
+                      {/* 하단 액션 바 */}
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
+                        <button
+                          onClick={() => navigate(`/program/${conf.configId}`, { state: { config: conf } })}
+                          className="btn btn-sm"
+                          style={{ flex: '1 1 130px' }}
+                        >
+                          개별 관리 <ArrowRight size={14} />
+                        </button>
+                        <button
+                          onClick={() => handleToggleStatus(conf)}
+                          disabled={!!toggleLoading[conf.configId]}
+                          className={`btn btn-sm ${conf.isActive !== false ? 'btn-warning' : 'btn-success'}`}
+                          title={conf.isActive !== false ? '알람 일시정지' : '알람 재개'}
+                        >
+                          {toggleLoading[conf.configId]
+                            ? <RefreshCw size={13} className="spin-icon" />
+                            : conf.isActive !== false
+                              ? <><Pause size={13} /> 일시정지</>
+                              : <><Play size={13} /> 재개</>}
+                        </button>
+                        <button
+                          onClick={() => handleTestWebhook(conf)}
+                          disabled={!!testLoading[conf.configId]}
+                          className="btn btn-secondary btn-sm"
+                          title="구글 챗 웹훅 테스트"
+                        >
+                          {testLoading[conf.configId]
+                            ? <><RefreshCw size={13} className="spin-icon" /> 발송중</>
+                            : <><Wifi size={13} /> 테스트</>}
+                        </button>
+                        {conf.formUrl && (
+                          <button
+                            onClick={() => handleCopyFormLink(conf.formUrl)}
+                            className="btn btn-secondary btn-sm"
+                            title="구글 설문지 링크 복사"
+                          >
+                            <Link2 size={13} /> 설문 복사
+                          </button>
+                        )}
+                      </div>
                     </li>
-                  ))}
-                </ul>
-              );
-            })()}
+                  );
+                })}
+              </ul>
+            )}
           </div>
         </section>
 
-        {/* ── 최근 알람 기록 ── */}
-        <section className="glass-panel" style={{ display: 'flex', flexDirection: 'column', maxHeight: '680px' }}>
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1.5rem', gap: '1rem' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', whiteSpace: 'nowrap' }}>
-              <Activity color="var(--primary)" />
-              <h2 style={{ margin: 0, wordBreak: 'keep-all' }}>최근 알람 기록</h2>
+        {/* ── 우측: 최근 알람 발송 기록 ── */}
+        <section className="glass-panel" style={{ display: 'flex', flexDirection: 'column', minHeight: '620px' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', marginBottom: '0.85rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <Activity color="var(--primary)" size={22} />
+              <h2 style={{ margin: 0 }}>최근 알람 기록</h2>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'nowrap', whiteSpace: 'nowrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
               {lastRefresh && (
-                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: '0.25rem', wordBreak: 'keep-all' }}>
+                <span style={{ fontSize: '0.76rem', color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
                   <Clock size={12} />
-                  {lastRefresh.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })} 갱신
+                  {lastRefresh.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
                 </span>
               )}
               <button
                 onClick={() => user && loadData(user.userId)}
-                className="btn btn-secondary"
-                style={{ padding: '0.4rem 0.75rem', display: 'flex', alignItems: 'center', gap: '0.3rem', fontSize: '0.8rem', whiteSpace: 'nowrap', wordBreak: 'keep-all' }}
-                title="새로고침"
+                className="btn btn-secondary btn-sm"
+                disabled={loading}
               >
-                <RefreshCw size={14} /> 새로고침
+                <RefreshCw size={13} className={loading ? 'spin-icon' : ''} /> 새로고침
               </button>
             </div>
           </div>
 
-          {/* 자동 새로고침 안내 */}
-          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '0.75rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
-            <RefreshCw size={11} /> 1분마다 자동 새로고침
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.9rem' }}>
+            <div style={{ display: 'flex', gap: '0.35rem' }}>
+              {[
+                { key: 'all', label: `전체 (${logs.length})` },
+                { key: 'success', label: `성공 (${stats.successLogs})` },
+                { key: 'error', label: `오류 (${stats.errorLogs})` },
+              ].map((f) => (
+                <button
+                  key={f.key}
+                  type="button"
+                  onClick={() => setLogFilter(f.key)}
+                  className={`filter-chip ${logFilter === f.key ? 'active' : ''}`}
+                  style={{ padding: '0.25rem 0.65rem', fontSize: '0.76rem' }}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+            <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+              <RefreshCw size={11} /> 1분 자동 갱신
+            </span>
           </div>
 
-          <div style={{ flex: 1, overflowY: 'auto', paddingRight: '0.5rem' }}>
-            {loading ? (
-              <p style={{ textAlign: 'center', marginTop: '2rem' }}>기록을 불러오는 중...</p>
-            ) : logs.length === 0 ? (
-              <div style={{ textAlign: 'center', marginTop: '3rem', color: 'var(--text-muted)' }}>
-                <Bell size={48} style={{ margin: '0 auto 1rem', opacity: 0.2 }} />
+          <div style={{ flex: 1, overflowY: 'auto', maxHeight: '640px', paddingRight: '0.25rem' }}>
+            {loading && logs.length === 0 ? (
+              <p style={{ textAlign: 'center', marginTop: '2.5rem' }}>기록을 불러오는 중...</p>
+            ) : filteredLogs.length === 0 ? (
+              <div style={{ textAlign: 'center', marginTop: '3.5rem', color: 'var(--text-muted)' }}>
+                <Bell size={44} style={{ margin: '0 auto 0.9rem', opacity: 0.2 }} />
                 <p>
                   {gasOutdated
-                    ? <strong style={{ color: '#B45309' }}>위 노란 안내에서 GAS를 업데이트해주세요.</strong>
-                    : '아직 발송된 알람 기록이 없습니다.'}
+                    ? <strong style={{ color: '#B45309' }}>상단 안내에서 GAS v6.0 업데이트를 진행해주세요.</strong>
+                    : '표시할 알람 기록이 없습니다.'}
                 </p>
               </div>
             ) : (
-              <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                {logs.map((log, idx) => {
+              <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+                {filteredLogs.map((log, idx) => {
                   const isSuccess = log.message.includes('성공');
-                  const isError   = log.message.includes('실패') || log.message.includes('오류');
+                  const isError = log.message.includes('실패') || log.message.includes('오류');
                   return (
-                    <li key={idx} style={{
-                      padding: '0.9rem 1rem',
-                      background: isSuccess ? 'rgba(209,250,229,0.5)' : isError ? 'rgba(254,226,226,0.5)' : 'rgba(255,255,255,0.5)',
-                      border: `1px solid ${isSuccess ? '#A7F3D0' : isError ? '#FECACA' : 'var(--surface-border)'}`,
-                      borderRadius: '8px'
-                    }}>
-                      <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginBottom: '0.4rem' }}>
+                    <li
+                      key={`${log.timestamp}-${idx}`}
+                      style={{
+                        padding: '0.85rem 0.95rem',
+                        background: isSuccess ? 'rgba(209,250,229,0.52)' : isError ? 'rgba(254,226,226,0.55)' : 'rgba(255,255,255,0.65)',
+                        border: `1px solid ${isSuccess ? '#A7F3D0' : isError ? '#FECACA' : 'var(--border-subtle)'}`,
+                        borderRadius: '10px',
+                      }}
+                    >
+                      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '0.35rem' }}>
                         {new Date(log.timestamp).toLocaleString('ko-KR')}
                       </div>
-                      <div style={{ fontSize: '0.9rem', whiteSpace: 'pre-wrap', wordBreak: 'break-all', color: isError ? '#B91C1C' : 'var(--text-main)' }}>
+                      <div style={{ fontSize: '0.86rem', whiteSpace: 'pre-wrap', wordBreak: 'break-word', lineHeight: 1.5, color: isError ? '#B91C1C' : 'var(--text-main)' }}>
                         {log.message}
                       </div>
                     </li>
@@ -371,34 +717,21 @@ export default function Dashboard() {
 
       {/* ── 삭제 확인 모달 ── */}
       {isDeleteModalOpen && targetToDelete && (
-        <div style={{
-          position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
-          background: 'rgba(0,0,0,0.5)', zIndex: 1000,
-          display: 'flex', justifyContent: 'center', alignItems: 'center',
-          backdropFilter: 'blur(4px)'
-        }}>
-          <div className="glass-panel animate-fade-in" style={{ width: '400px', maxWidth: '90%', padding: '2rem', textAlign: 'center' }}>
-            <Trash2 size={48} color="#B91C1C" style={{ marginBottom: '1rem' }} />
-            <h2 style={{ marginTop: 0, marginBottom: '0.5rem' }}>정말 삭제하시겠습니까?</h2>
-            <p style={{ color: 'var(--text-muted)', marginBottom: '2rem' }}>
-              <strong>{targetToDelete.name}</strong> 알람 설정이 삭제됩니다.
+        <div className="modal-backdrop">
+          <div className="glass-panel animate-fade-in" style={{ width: '420px', maxWidth: '100%', textAlign: 'center', background: 'white' }}>
+            <Trash2 size={44} color="#DC2626" style={{ marginBottom: '0.85rem' }} />
+            <h2 style={{ marginBottom: '0.5rem' }}>프로그램을 삭제하시겠습니까?</h2>
+            <p style={{ marginBottom: '1.75rem', fontSize: '0.92rem' }}>
+              <strong>{targetToDelete.name}</strong> 프로그램 및 연결된 자동 알람 설정이 삭제됩니다.<br />
+              <span style={{ fontSize: '0.82rem' }}>(구글 스프레드시트 원본 데이터는 삭제되지 않습니다.)</span>
             </p>
-            <div style={{ display: 'flex', gap: '1rem' }}>
+            <div style={{ display: 'flex', gap: '0.75rem' }}>
               <button onClick={() => setIsDeleteModalOpen(false)} className="btn btn-secondary" style={{ flex: 1 }}>취소</button>
-              <button onClick={deleteConfig} className="btn" style={{ flex: 1, background: '#B91C1C' }}>삭제하기</button>
+              <button onClick={deleteConfig} className="btn btn-danger" style={{ flex: 1 }}>삭제하기</button>
             </div>
           </div>
         </div>
       )}
-
-      <style>{`
-        .spin-icon { animation: spin 1s linear infinite; }
-        @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-        @media (max-width: 768px) {
-          .glass-panel { padding: 1.25rem; }
-          div[style*="gridTemplateColumns"] { grid-template-columns: 1fr !important; }
-        }
-      `}</style>
     </div>
   );
 }

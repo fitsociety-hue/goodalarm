@@ -1,11 +1,14 @@
 // =============================================================
-//  Good Alarm - Backend v5.6 (Google Apps Script)
+//  Good Alarm - Backend v6.0 (Google Apps Script)
 //
-//  ★★★ v5.6 핵심 변경 ★★★
-//  [UI 정리] 지금 즉시 확인 / 미수신 재발송 API 제거
-//  [즉시발송] 설정 추가/수정 즉시 미처리 데이터 자동 발송
-//  [안정화]  onFormSubmitHandler + 1분 폴링 이중 감지
-//  [버그픽스] BACKEND_SS_ID 저장, 시트 초기화 자동 감지
+//  ★★★ v6.0 주요 개선 사항 ★★★
+//  [프로그램 개별 관리] 분류(교육/프로그램/행사/기타), 정원, 담당자,
+//                      설명, 설문 URL, 활성/일시정지, 커스텀 알림문 지원
+//  [신청자 관리 API]   getApplicants / syncProgram / resendApplicant / verifySheet
+//  [신뢰성 근본 강화]  LockService 동시성 제어(중복 발송 방지),
+//                      주말 누적 응답 누락 버그 수정, 웹훅 실패 시 행 유실 방지,
+//                      타 시트 폼 제출 시 오탐 로그 제거, 공용 트리거 안전 삭제
+//  [메시지 고도화]     날짜 KST 자동 포맷, 정원 현황 및 마감/초과 자동 안내
 //
 //  [GAS 배포 절차]
 //  1. 이 코드 전체를 GAS 편집기에 붙여넣기 → Ctrl+S 저장
@@ -14,7 +17,17 @@
 //  4. 대시보드에서 새 배포 URL 입력 → 저장
 // =============================================================
 
-const GAS_VERSION = 57; // 5.7
+const GAS_VERSION = 60; // v6.0
+const TZ = 'Asia/Seoul';
+
+const CONFIG_HEADERS = [
+  'configId', 'userId', 'name', 'sheetUrl', 'chatWebhook',
+  'lastCheckedRow', 'startDate', 'endDate', 'weekdaysOnly', 'formTriggerId',
+  'category', 'description', 'capacity', 'manager', 'formUrl',
+  'isActive', 'customMessage', 'createdAt'
+];
+
+const LOG_HEADERS = ['timestamp', 'userId', 'message', 'configId'];
 
 // =============================================================
 //  백엔드 스프레드시트 안전 접근
@@ -23,7 +36,7 @@ const GAS_VERSION = 57; // 5.7
 // =============================================================
 function getBackendSs() {
   const props = PropertiesService.getScriptProperties();
-  const id    = props.getProperty('BACKEND_SS_ID');
+  const id = props.getProperty('BACKEND_SS_ID');
   if (id) {
     try { return SpreadsheetApp.openById(id); }
     catch (ex) { Logger.log('[getBackendSs] openById 실패: ' + ex.message); }
@@ -46,24 +59,46 @@ function getSheet(name) {
 }
 
 // =============================================================
-//  DB 초기화 (BACKEND_SS_ID 저장 포함)
+//  DB 초기화 및 스키마 자동 마이그레이션 (기존 v5 데이터 100% 보존)
 // =============================================================
 function setup() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  PropertiesService.getScriptProperties().setProperty('BACKEND_SS_ID', ss.getId());
-  Logger.log('[setup] BACKEND_SS_ID=' + ss.getId());
+  const ss = getBackendSs() || SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) return;
+
+  const props = PropertiesService.getScriptProperties();
+  props.setProperty('BACKEND_SS_ID', ss.getId());
 
   const schemas = {
-    'Users':     ['userId', 'name', 'team', 'password'],
-    'ConfigsV2': ['configId', 'userId', 'name', 'sheetUrl', 'chatWebhook',
-                  'lastCheckedRow', 'startDate', 'endDate', 'weekdaysOnly', 'formTriggerId'],
-    'Logs':      ['timestamp', 'userId', 'message']
+    'Users': ['userId', 'name', 'team', 'password'],
+    'ConfigsV2': CONFIG_HEADERS,
+    'Logs': LOG_HEADERS
   };
-  Object.entries(schemas).forEach(([name, headers]) => {
-    if (!ss.getSheetByName(name)) ss.insertSheet(name).appendRow(headers);
+
+  Object.entries(schemas).forEach(([sheetName, headers]) => {
+    let sh = ss.getSheetByName(sheetName);
+    if (!sh) {
+      sh = ss.insertSheet(sheetName);
+      sh.appendRow(headers);
+      return;
+    }
+    // 기존 시트에 누락된 확장 컬럼 헤더만 안전하게 추가
+    const existingCols = sh.getLastColumn();
+    if (existingCols < headers.length) {
+      for (let col = existingCols + 1; col <= headers.length; col++) {
+        sh.getRange(1, col).setValue(headers[col - 1]);
+      }
+      Logger.log(`[setup] ${sheetName} 스키마 확장 완료 (${existingCols} → ${headers.length}열)`);
+    }
   });
-  const cfgSheet = ss.getSheetByName('ConfigsV2');
-  if (cfgSheet && cfgSheet.getLastColumn() < 10) cfgSheet.getRange(1, 10).setValue('formTriggerId');
+
+  props.setProperty('SCHEMA_VERSION', String(GAS_VERSION));
+}
+
+function ensureSetup() {
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty('SCHEMA_VERSION') !== String(GAS_VERSION) || !getSheet('ConfigsV2')) {
+    setup();
+  }
 }
 
 // =============================================================
@@ -72,7 +107,7 @@ function setup() {
 function ensurePollingTrigger() {
   try {
     const props = PropertiesService.getScriptProperties();
-    const last  = parseInt(props.getProperty('pollingChecked') || '0');
+    const last = parseInt(props.getProperty('pollingChecked') || '0', 10);
     if (Date.now() - last < 5 * 60 * 1000) return;
     const exists = ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'checkAndSendAlarms');
     if (!exists) {
@@ -84,12 +119,12 @@ function ensurePollingTrigger() {
 }
 
 // =============================================================
-//  onFormSubmit 트리거 설치
+//  onFormSubmit 트리거 설치 및 안전한 제거
 // =============================================================
 function installFormTrigger(sheetUrl) {
   try {
     const targetSs = SpreadsheetApp.openByUrl(sheetUrl);
-    const ssId     = targetSs.getId();
+    const ssId = targetSs.getId();
     const existing = ScriptApp.getProjectTriggers().find(t =>
       t.getHandlerFunction() === 'onFormSubmitHandler' && t.getTriggerSourceId() === ssId
     );
@@ -105,7 +140,26 @@ function installFormTrigger(sheetUrl) {
 
 function removeFormTrigger(triggerId) {
   if (!triggerId) return;
-  ScriptApp.getProjectTriggers().forEach(t => { if (t.getUniqueId() === triggerId) ScriptApp.deleteTrigger(t); });
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getUniqueId() === triggerId) ScriptApp.deleteTrigger(t);
+  });
+}
+
+function removeFormTriggerIfUnused(triggerId, excludeConfigId) {
+  if (!triggerId) return;
+  const sheet = getSheet('ConfigsV2');
+  if (sheet && sheet.getLastRow() > 1) {
+    const data = sheet.getDataRange().getValues();
+    const stillUsed = data.slice(1).some(row =>
+      String(row[0]).trim() !== String(excludeConfigId).trim() &&
+      String(row[9] || '').trim() === String(triggerId).trim()
+    );
+    if (stillUsed) {
+      Logger.log(`[removeFormTriggerIfUnused] 다른 프로그램에서 사용 중이므로 트리거 유지: ${triggerId}`);
+      return;
+    }
+  }
+  removeFormTrigger(triggerId);
 }
 
 // =============================================================
@@ -113,29 +167,36 @@ function removeFormTrigger(triggerId) {
 // =============================================================
 function doPost(e) {
   try {
-    if (!e || !e.postData || !e.postData.contents) return jsonResponse({ success: false, message: 'No payload' });
+    if (!e || !e.postData || !e.postData.contents) {
+      return jsonResponse({ success: false, message: 'No payload' });
+    }
     const data = JSON.parse(e.postData.contents);
-    setup();
+    ensureSetup();
     ensurePollingTrigger();
 
     const routes = {
-      register:     () => handleRegister(data),
-      login:        () => handleLogin(data),
-      getConfig:    () => handleGetConfig(data),
-      addConfig:    () => handleAddConfig(data),
-      updateConfig: () => handleUpdateConfig(data),
-      deleteConfig: () => handleDeleteConfig(data),
-      getLogs:      () => handleGetLogs(data),
-      testWebhook:  () => handleTestWebhook(data),
-      checkVersion: () => ({ success: true, version: GAS_VERSION, message: `Good Alarm Backend V${GAS_VERSION}` }),
+      register:           () => handleRegister(data),
+      login:              () => handleLogin(data),
+      getConfig:          () => handleGetConfig(data),
+      addConfig:          () => handleAddConfig(data),
+      updateConfig:       () => handleUpdateConfig(data),
+      deleteConfig:       () => handleDeleteConfig(data),
+      toggleConfigStatus: () => handleToggleConfigStatus(data),
+      verifySheet:        () => handleVerifySheet(data),
+      getApplicants:      () => handleGetApplicants(data),
+      syncProgram:        () => handleSyncProgram(data),
+      resendApplicant:    () => handleResendApplicant(data),
+      getLogs:            () => handleGetLogs(data),
+      testWebhook:        () => handleTestWebhook(data),
+      checkVersion:       () => ({ success: true, version: GAS_VERSION, message: `Good Alarm Backend V${GAS_VERSION}` }),
     };
 
     const action = data.action;
     if (!routes[action]) return jsonResponse({ success: false, message: `알 수 없는 액션: ${action}` });
     return jsonResponse(routes[action]());
   } catch (err) {
-    Logger.log('[doPost] 예외: ' + err.stack);
-    return jsonResponse({ success: false, error: err.toString() });
+    Logger.log('[doPost] 예외: ' + (err.stack || err.toString()));
+    return jsonResponse({ success: false, message: `서버 오류: ${err.message || err.toString()}` });
   }
 }
 
@@ -147,112 +208,537 @@ function jsonResponse(obj) {
 //  회원가입 / 로그인
 // =============================================================
 function handleRegister({ name, team, password }) {
-  const sheet = getSheet('Users'); const data = sheet.getDataRange().getValues(); const userId = `${name}_${team}`;
-  for (let i = 1; i < data.length; i++) { if (data[i][0] === userId) return { success: false, message: '이미 존재하는 사용자입니다.' }; }
-  sheet.appendRow([userId, name, team, password]);
-  return { success: true, userId, name, team };
+  const cleanName = String(name || '').trim();
+  const cleanTeam = String(team || '').trim();
+  const cleanPw   = String(password || '').trim();
+  if (!cleanName || !cleanTeam || cleanPw.length !== 4) {
+    return { success: false, message: '이름, 팀명, 숫자 4자리 비밀번호를 정확히 입력해주세요.' };
+  }
+  const sheet = getSheet('Users');
+  const data = sheet.getDataRange().getValues();
+  const userId = `${cleanName}_${cleanTeam}`;
+  for (let i = 1; i < data.length; i++) {
+    if (String(data[i][0]).trim() === userId) {
+      return { success: false, message: '이미 존재하는 사용자입니다.' };
+    }
+  }
+  sheet.appendRow([userId, cleanName, cleanTeam, cleanPw]);
+  return { success: true, userId, name: cleanName, team: cleanTeam };
 }
 
 function handleLogin({ name, team, password }) {
-  const sheet = getSheet('Users'); const data = sheet.getDataRange().getValues(); const userId = `${name}_${team}`;
+  const cleanName = String(name || '').trim();
+  const cleanTeam = String(team || '').trim();
+  const cleanPw   = String(password || '').trim();
+  const sheet = getSheet('Users');
+  const data = sheet.getDataRange().getValues();
+  const userId = `${cleanName}_${cleanTeam}`;
   for (let i = 1; i < data.length; i++) {
-    if (data[i][0] === userId && String(data[i][3]) === String(password)) return { success: true, userId, name, team };
+    if (String(data[i][0]).trim() === userId && String(data[i][3]).trim() === cleanPw) {
+      return { success: true, userId, name: cleanName, team: cleanTeam };
+    }
   }
   return { success: false, message: '이름, 팀명, 비밀번호를 확인해주세요.' };
 }
 
 // =============================================================
-//  설정 목록 조회
+//  Config 행 파싱 / 직렬화 유틸
+// =============================================================
+function parseConfigRow(row) {
+  const rawActive = row[15];
+  const isActive = (rawActive === '' || rawActive === undefined || rawActive === null)
+    ? true
+    : (rawActive === true || String(rawActive).toLowerCase() === 'true');
+
+  return {
+    configId:       String(row[0] || '').trim(),
+    userId:         String(row[1] || '').trim(),
+    name:           String(row[2] || '').trim(),
+    sheetUrl:       String(row[3] || '').trim(),
+    chatWebhook:    String(row[4] || '').trim(),
+    lastCheckedRow: parseInt(row[5], 10) || 0,
+    startDate:      fmtDate(row[6], TZ),
+    endDate:        fmtDate(row[7], TZ),
+    weekdaysOnly:   row[8] === true || String(row[8]).toLowerCase() === 'true',
+    formTriggerId:  String(row[9] || '').trim(),
+    category:       String(row[10] || '').trim() || '프로그램',
+    description:    String(row[11] || ''),
+    capacity:       Math.max(0, parseInt(row[12], 10) || 0),
+    manager:        String(row[13] || '').trim(),
+    formUrl:        String(row[14] || '').trim(),
+    isActive:       isActive,
+    customMessage:  String(row[16] || ''),
+    createdAt:      row[17] ? (row[17] instanceof Date ? row[17].toISOString() : String(row[17])) : ''
+  };
+}
+
+function validateConfigInput({ name, sheetUrl, chatWebhook, startDate, endDate }) {
+  if (!String(name || '').trim()) return '프로그램/교육 이름을 입력해주세요.';
+  if (!String(sheetUrl || '').trim() || !String(sheetUrl).includes('docs.google.com/spreadsheets')) {
+    return '올바른 구글 스프레드시트 URL을 입력해주세요.';
+  }
+  if (!String(chatWebhook || '').trim() || !String(chatWebhook).startsWith('https://')) {
+    return '올바른 구글 챗 웹훅 URL을 입력해주세요.';
+  }
+  if (startDate && endDate && String(startDate) > String(endDate)) {
+    return '종료일은 시작일보다 빠를 수 없습니다.';
+  }
+  return '';
+}
+
+// =============================================================
+//  프로그램 목록 조회 (실시간 신청자 수 포함)
 // =============================================================
 function handleGetConfig({ userId }) {
   const sheet = getSheet('ConfigsV2');
-  if (!sheet) return { success: true, configs: [] };
-  const data = sheet.getDataRange().getValues(); const TZ = 'Asia/Seoul'; const configs = [];
+  if (!sheet || sheet.getLastRow() < 2) return { success: true, configs: [] };
+
+  const data = sheet.getDataRange().getValues();
+  const configs = [];
+  const ssCache = {};
+
   for (let i = 1; i < data.length; i++) {
-    if (data[i][1] !== userId) continue;
+    if (String(data[i][1]).trim() !== String(userId).trim()) continue;
+    const cfg = parseConfigRow(data[i]);
+
+    // 실시간 신청자 수 및 시트 상태 확인 (같은 스프레드시트는 캐시 재사용)
+    let applicantCount = Math.max(0, cfg.lastCheckedRow - 1);
+    let pendingCount = 0;
+    let sheetName = '';
+    let sheetError = '';
+
+    if (cfg.sheetUrl) {
+      try {
+        const ds = getTargetSheetCached(cfg.sheetUrl, ssCache);
+        sheetName = ds.getName();
+        const totalRows = ds.getLastRow();
+        if (totalRows <= 1) {
+          applicantCount = 0;
+        } else {
+          const colAtoLast = ds.getDataRange().getValues();
+          applicantCount = countNonEmptyDataRows(colAtoLast);
+        }
+        pendingCount = totalRows > cfg.lastCheckedRow ? (totalRows - Math.max(cfg.lastCheckedRow, 1)) : 0;
+      } catch (ex) {
+        sheetError = ex.message || '스프레드시트 접근 불가';
+      }
+    }
+
     configs.push({
-      configId: data[i][0], name: data[i][2], sheetUrl: data[i][3], chatWebhook: data[i][4],
-      lastCheckedRow: parseInt(data[i][5]) || 0,
-      startDate: fmtDate(data[i][6], TZ), endDate: fmtDate(data[i][7], TZ),
-      weekdaysOnly: data[i][8] === true || String(data[i][8]).toLowerCase() === 'true',
-      formTriggerId: String(data[i][9] || '').trim(),
+      ...cfg,
+      applicantCount,
+      pendingCount,
+      sheetName,
+      sheetError
     });
   }
+
   return { success: true, configs };
 }
 
 // =============================================================
-//  ★ 설정 추가 → 미처리 데이터 즉시 발송
+//  프로그램 생성 (추가)
 // =============================================================
-function handleAddConfig({ userId, name, sheetUrl, chatWebhook, startDate, endDate, weekdaysOnly }) {
-  const sheet = getSheet('ConfigsV2');
-  let lastCheckedRow = 0, formTriggerId = '';
+function handleAddConfig(payload) {
+  const {
+    userId, name, sheetUrl, chatWebhook, startDate, endDate, weekdaysOnly,
+    category, description, capacity, manager, formUrl, isActive, customMessage
+  } = payload;
 
-  if (sheetUrl) {
-    try {
-      const ds = getTargetSheet(sheetUrl);
-      lastCheckedRow = ds.getLastRow();
-      formTriggerId  = installFormTrigger(sheetUrl);
-    } catch (e) {
-      return { success: false, message: `스프레드시트 접근 불가: ${e.message}` };
-    }
+  const validationErr = validateConfigInput(payload);
+  if (validationErr) return { success: false, message: validationErr };
+
+  const sheet = getSheet('ConfigsV2');
+  const cleanSheetUrl = String(sheetUrl).trim();
+  let lastCheckedRow = 0;
+  let formTriggerId = '';
+
+  try {
+    const ds = getTargetSheet(cleanSheetUrl);
+    lastCheckedRow = ds.getLastRow();
+    formTriggerId = installFormTrigger(cleanSheetUrl);
+  } catch (e) {
+    return { success: false, message: `스프레드시트 접근 불가: ${e.message}` };
   }
 
   const configId = Utilities.getUuid();
-  sheet.appendRow([configId, userId, name, sheetUrl, chatWebhook,
-                   lastCheckedRow, startDate || '', endDate || '', weekdaysOnly || false, formTriggerId]);
+  const cleanCategory = String(category || '프로그램').trim() || '프로그램';
+  const cleanCapacity = Math.max(0, parseInt(capacity, 10) || 0);
+  const activeVal = isActive === undefined ? true : Boolean(isActive);
+  const nowIso = new Date().toISOString();
+
+  sheet.appendRow([
+    configId,
+    String(userId).trim(),
+    String(name).trim(),
+    cleanSheetUrl,
+    String(chatWebhook).trim(),
+    lastCheckedRow,
+    startDate || '',
+    endDate || '',
+    Boolean(weekdaysOnly),
+    formTriggerId,
+    cleanCategory,
+    String(description || '').trim(),
+    cleanCapacity,
+    String(manager || '').trim(),
+    String(formUrl || '').trim(),
+    activeVal,
+    String(customMessage || '').trim(),
+    nowIso
+  ]);
+
   PropertiesService.getScriptProperties().setProperty('pollingChecked', '0');
-  return { success: true, message: `설정이 추가되었습니다. ⚡ 즉시 알람이 활성화됩니다. (초기 행: ${lastCheckedRow})` };
+  appendLog(userId, `[${String(name).trim()}] 새 ${cleanCategory} 생성 완료 (기존 응답 ${Math.max(0, lastCheckedRow - 1)}건 기준)`, configId);
+
+  return {
+    success: true,
+    configId,
+    message: `'${String(name).trim()}'이(가) 생성되었습니다. ⚡ 즉시 알람이 활성화됩니다.`
+  };
 }
 
 // =============================================================
-//  설정 수정
+//  프로그램 수정
 // =============================================================
-function handleUpdateConfig({ userId, configId, name, sheetUrl, chatWebhook, startDate, endDate, weekdaysOnly }) {
-  const sheet = getSheet('ConfigsV2'); const data = sheet.getDataRange().getValues();
+function handleUpdateConfig(payload) {
+  const {
+    userId, configId, name, sheetUrl, chatWebhook, startDate, endDate, weekdaysOnly,
+    category, description, capacity, manager, formUrl, isActive, customMessage
+  } = payload;
+
+  const validationErr = validateConfigInput(payload);
+  if (validationErr) return { success: false, message: validationErr };
+
+  const sheet = getSheet('ConfigsV2');
+  const data = sheet.getDataRange().getValues();
+
   for (let i = 1; i < data.length; i++) {
-    if (data[i][0] !== configId || data[i][1] !== userId) continue;
-    const oldUrl = String(data[i][3]).trim(), newUrl = String(sheetUrl).trim();
-    let lastCheckedRow = parseInt(data[i][5]) || 0, formTriggerId = String(data[i][9] || '').trim();
-    if (oldUrl !== newUrl && newUrl) {
-      if (formTriggerId) removeFormTrigger(formTriggerId);
-      try { lastCheckedRow = getTargetSheet(newUrl).getLastRow(); formTriggerId = installFormTrigger(newUrl); }
-      catch (e) { return { success: false, message: `새 스프레드시트 접근 불가: ${e.message}` }; }
+    if (String(data[i][0]).trim() !== String(configId).trim() || String(data[i][1]).trim() !== String(userId).trim()) {
+      continue;
     }
-    sheet.getRange(i+1,3).setValue(name); sheet.getRange(i+1,4).setValue(sheetUrl);
-    sheet.getRange(i+1,5).setValue(chatWebhook); sheet.getRange(i+1,6).setValue(lastCheckedRow);
-    sheet.getRange(i+1,7).setValue(startDate||''); sheet.getRange(i+1,8).setValue(endDate||'');
-    sheet.getRange(i+1,9).setValue(weekdaysOnly||false); sheet.getRange(i+1,10).setValue(formTriggerId);
+    const oldUrl = String(data[i][3] || '').trim();
+    const newUrl = String(sheetUrl).trim();
+    let lastCheckedRow = parseInt(data[i][5], 10) || 0;
+    let formTriggerId = String(data[i][9] || '').trim();
+
+    if (oldUrl !== newUrl && newUrl) {
+      if (formTriggerId) removeFormTriggerIfUnused(formTriggerId, configId);
+      try {
+        lastCheckedRow = getTargetSheet(newUrl).getLastRow();
+        formTriggerId = installFormTrigger(newUrl);
+      } catch (e) {
+        return { success: false, message: `새 스프레드시트 접근 불가: ${e.message}` };
+      }
+    }
+
+    const rowNum = i + 1;
+    const existingCreatedAt = data[i][17] || new Date().toISOString();
+    const cleanCategory = String(category || data[i][10] || '프로그램').trim();
+    const cleanCapacity = Math.max(0, parseInt(capacity, 10) || 0);
+    const activeVal = isActive === undefined ? true : Boolean(isActive);
+
+    sheet.getRange(rowNum, 3, 1, 16).setValues([[
+      String(name).trim(),
+      newUrl,
+      String(chatWebhook).trim(),
+      lastCheckedRow,
+      startDate || '',
+      endDate || '',
+      Boolean(weekdaysOnly),
+      formTriggerId,
+      cleanCategory,
+      String(description || '').trim(),
+      cleanCapacity,
+      String(manager || '').trim(),
+      String(formUrl || '').trim(),
+      activeVal,
+      String(customMessage || '').trim(),
+      existingCreatedAt
+    ]]);
+
     PropertiesService.getScriptProperties().setProperty('pollingChecked', '0');
-    return { success: true, message: '저장되었습니다.' };
+    appendLog(userId, `[${String(name).trim()}] 프로그램 설정이 수정되었습니다.`, configId);
+    return { success: true, message: '프로그램 설정이 저장되었습니다.' };
   }
-  return { success: false, message: '설정을 찾을 수 없습니다.' };
+
+  return { success: false, message: '프로그램을 찾을 수 없습니다.' };
 }
 
 // =============================================================
-//  설정 삭제
+//  프로그램 활성/일시정지 빠른 토글
+// =============================================================
+function handleToggleConfigStatus({ userId, configId, isActive }) {
+  const sheet = getSheet('ConfigsV2');
+  const data = sheet.getDataRange().getValues();
+  for (let i = 1; i < data.length; i++) {
+    if (String(data[i][0]).trim() !== String(configId).trim() || String(data[i][1]).trim() !== String(userId).trim()) {
+      continue;
+    }
+    const nextActive = Boolean(isActive);
+    const configName = String(data[i][2] || '').trim();
+    sheet.getRange(i + 1, 16).setValue(nextActive);
+    appendLog(
+      userId,
+      nextActive ? `[${configName}] ▶️ 알람 운영을 재개했습니다.` : `[${configName}] ⏸️ 알람을 일시정지했습니다.`,
+      configId
+    );
+    return {
+      success: true,
+      isActive: nextActive,
+      message: nextActive ? `'${configName}' 알람이 활성화되었습니다.` : `'${configName}' 알람이 일시정지되었습니다.`
+    };
+  }
+  return { success: false, message: '프로그램을 찾을 수 없습니다.' };
+}
+
+// =============================================================
+//  프로그램 삭제 (공용 트리거 안전 처리)
 // =============================================================
 function handleDeleteConfig({ userId, configId }) {
-  const sheet = getSheet('ConfigsV2'); const data = sheet.getDataRange().getValues();
+  const sheet = getSheet('ConfigsV2');
+  const data = sheet.getDataRange().getValues();
   for (let i = 1; i < data.length; i++) {
-    if (data[i][0] !== configId || data[i][1] !== userId) continue;
-    removeFormTrigger(String(data[i][9] || '').trim()); sheet.deleteRow(i + 1);
-    return { success: true, message: '삭제되었습니다.' };
+    if (String(data[i][0]).trim() !== String(configId).trim() || String(data[i][1]).trim() !== String(userId).trim()) {
+      continue;
+    }
+    const triggerId = String(data[i][9] || '').trim();
+    const configName = String(data[i][2] || '').trim();
+    removeFormTriggerIfUnused(triggerId, configId);
+    sheet.deleteRow(i + 1);
+    appendLog(userId, `[${configName}] 프로그램이 삭제되었습니다.`, configId);
+    return { success: true, message: `'${configName}' 프로그램이 삭제되었습니다.` };
   }
   return { success: false, message: '설정을 찾을 수 없거나 권한이 없습니다.' };
 }
 
 // =============================================================
-//  로그 조회
+//  스프레드시트 연결 미리보기/검증 (생성/수정 폼용)
 // =============================================================
-function handleGetLogs({ userId }) {
-  const sheet = getSheet('Logs'); if (!sheet) return { success: true, logs: [] };
-  const data = sheet.getDataRange().getValues(); const logs = [];
-  for (let i = data.length - 1; i >= 1; i--) {
-    if (data[i][1] !== userId) continue;
-    logs.push({ timestamp: data[i][0], message: String(data[i][2]) });
-    if (logs.length >= 100) break;
+function handleVerifySheet({ sheetUrl }) {
+  const cleanUrl = String(sheetUrl || '').trim();
+  if (!cleanUrl || !cleanUrl.includes('docs.google.com/spreadsheets')) {
+    return { success: false, message: '올바른 구글 스프레드시트 URL을 입력해주세요.' };
   }
+  try {
+    const ss = SpreadsheetApp.openByUrl(cleanUrl);
+    const ds = getTargetSheetFromSs(ss, cleanUrl);
+    const totalRows = ds.getLastRow();
+    const lastCol = ds.getLastColumn();
+    const headers = lastCol > 0 && totalRows > 0
+      ? ds.getRange(1, 1, 1, lastCol).getValues()[0].map(h => String(h || '').trim())
+      : [];
+    const applicantCount = totalRows > 1 ? countNonEmptyDataRows(ds.getDataRange().getValues()) : 0;
+
+    return {
+      success: true,
+      spreadsheetName: ss.getName(),
+      sheetName: ds.getName(),
+      headers,
+      totalRows,
+      applicantCount,
+      message: `연결 성공! [${ss.getName()} / ${ds.getName()}] (현재 신청자 ${applicantCount}명)`
+    };
+  } catch (ex) {
+    return {
+      success: false,
+      message: `스프레드시트 접근 실패: ${ex.message} (시트 공유 권한을 확인해주세요)`
+    };
+  }
+}
+
+// =============================================================
+//  개별 프로그램 신청자 목록 조회
+// =============================================================
+function handleGetApplicants({ userId, configId }) {
+  const found = findConfigRow(userId, configId);
+  if (!found) return { success: false, message: '프로그램을 찾을 수 없습니다.' };
+
+  const { cfg } = found;
+  if (!cfg.sheetUrl) return { success: false, message: '연결된 스프레드시트 URL이 없습니다.' };
+
+  try {
+    const ds = getTargetSheet(cfg.sheetUrl);
+    const totalRows = ds.getLastRow();
+    if (totalRows === 0) {
+      return {
+        success: true,
+        sheetName: ds.getName(),
+        headers: [],
+        applicants: [],
+        totalApplicants: 0,
+        lastCheckedRow: cfg.lastCheckedRow,
+        pendingCount: 0
+      };
+    }
+
+    const values = ds.getDataRange().getValues();
+    const headers = (values[0] || []).map(h => String(h || '').trim());
+    const applicants = [];
+
+    for (let r = 1; r < values.length; r++) {
+      const row = values[r];
+      if (!row || row.every(c => String(c == null ? '' : c).trim() === '')) continue;
+      const rowNumber = r + 1;
+      applicants.push({
+        rowNumber,
+        notified: rowNumber <= cfg.lastCheckedRow,
+        values: row.map(cell => formatCellValue(cell, TZ))
+      });
+    }
+
+    const pendingCount = applicants.filter(a => !a.notified).length;
+
+    return {
+      success: true,
+      sheetName: ds.getName(),
+      headers,
+      applicants,
+      totalApplicants: applicants.length,
+      lastCheckedRow: cfg.lastCheckedRow,
+      pendingCount
+    };
+  } catch (ex) {
+    return { success: false, message: `신청자 목록 조회 실패: ${ex.message}` };
+  }
+}
+
+// =============================================================
+//  개별 프로그램 수동 동기화 & 미발송 알림 즉시 체크/발송
+// =============================================================
+function handleSyncProgram({ userId, configId, sendUnsent }) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(15000)) {
+    return { success: false, message: '다른 알림 작업이 진행 중입니다. 잠시 후 다시 시도해주세요.' };
+  }
+
+  try {
+    const found = findConfigRow(userId, configId);
+    if (!found) return { success: false, message: '프로그램을 찾을 수 없습니다.' };
+
+    const { sheet, rowNum, cfg } = found;
+    if (!cfg.sheetUrl) return { success: false, message: '연결된 스프레드시트 URL이 없습니다.' };
+
+    const ds = getTargetSheet(cfg.sheetUrl);
+    if (!sendUnsent) {
+      const totalRows = ds.getLastRow();
+      const applicantCount = totalRows > 1 ? countNonEmptyDataRows(ds.getDataRange().getValues()) : 0;
+      const pendingCount = totalRows > cfg.lastCheckedRow ? (totalRows - Math.max(cfg.lastCheckedRow, 1)) : 0;
+      return {
+        success: true,
+        applicantCount,
+        pendingCount,
+        lastCheckedRow: cfg.lastCheckedRow,
+        message: `동기화 완료 (신청자 ${applicantCount}명, 미발송 ${pendingCount}건)`
+      };
+    }
+
+    if (!cfg.chatWebhook) {
+      return { success: false, message: '구글 챗 웹훅 URL이 등록되지 않았습니다.' };
+    }
+
+    const result = processPendingRows(sheet, rowNum, cfg, ds, '🔄수동 동기화');
+    const summaryMsg = result.sentCount > 0
+      ? `신규 신청자 ${result.sentCount}건의 알림을 발송했습니다.` + (result.failedCount > 0 ? ` (실패 ${result.failedCount}건)` : '')
+      : result.failedCount > 0
+        ? `알림 발송에 실패했습니다 (${result.failedCount}건). 웹훅 URL을 확인해주세요.`
+        : '새로 발송할 미처리 신청자가 없습니다.';
+
+    return {
+      success: result.failedCount === 0,
+      sentCount: result.sentCount,
+      failedCount: result.failedCount,
+      lastCheckedRow: result.lastCheckedRow,
+      message: summaryMsg
+    };
+  } catch (ex) {
+    return { success: false, message: `동기화 중 오류: ${ex.message}` };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// =============================================================
+//  특정 신청자 알림 수동 재발송
+// =============================================================
+function handleResendApplicant({ userId, configId, rowNumber }) {
+  const found = findConfigRow(userId, configId);
+  if (!found) return { success: false, message: '프로그램을 찾을 수 없습니다.' };
+
+  const { cfg } = found;
+  if (!cfg.chatWebhook) return { success: false, message: '구글 챗 웹훅 URL이 등록되지 않았습니다.' };
+
+  const targetRow = parseInt(rowNumber, 10);
+  if (!targetRow || targetRow < 2) return { success: false, message: '올바른 신청자 행 번호가 아닙니다.' };
+
+  try {
+    const ds = getTargetSheet(cfg.sheetUrl);
+    const totalRows = ds.getLastRow();
+    if (targetRow > totalRows) return { success: false, message: '해당 신청자 행을 찾을 수 없습니다.' };
+
+    const allValues = ds.getDataRange().getValues();
+    const headers = allValues[0] || [];
+    const rowData = allValues[targetRow - 1];
+    if (!rowData || rowData.every(c => String(c == null ? '' : c).trim() === '')) {
+      return { success: false, message: '비어있는 행입니다.' };
+    }
+
+    const totalApplicants = countNonEmptyDataRows(allValues);
+    const msg = buildMessage(cfg, headers, rowData, totalApplicants, true);
+    const ok = sendWebhook(cfg.chatWebhook, msg);
+
+    appendLog(
+      userId,
+      ok ? `[${cfg.name}] 🔁수동 재발송 성공 (row ${targetRow})\n${msg}` : `[${cfg.name}] ❌수동 재발송 실패 (row ${targetRow})`,
+      cfg.configId
+    );
+
+    // 아직 lastCheckedRow보다 뒤쪽 행이었는데 재발송에 성공했고 바로 다음 행이면 포인터 갱신은 수동 동기화에 위임
+    return {
+      success: ok,
+      message: ok ? `${targetRow - 1}번 신청자 알림을 구글 챗으로 재발송했습니다.` : '웹훅 전송에 실패했습니다. URL을 확인해주세요.'
+    };
+  } catch (ex) {
+    return { success: false, message: `재발송 오류: ${ex.message}` };
+  }
+}
+
+// =============================================================
+//  로그 조회 (전체 또는 특정 configId 필터 지원)
+// =============================================================
+function handleGetLogs({ userId, configId }) {
+  const sheet = getSheet('Logs');
+  if (!sheet || sheet.getLastRow() < 2) return { success: true, logs: [] };
+
+  let targetName = '';
+  if (configId) {
+    const found = findConfigRow(userId, configId);
+    if (found) targetName = found.cfg.name;
+  }
+
+  const data = sheet.getDataRange().getValues();
+  const logs = [];
+  const limit = configId ? 150 : 120;
+
+  for (let i = data.length - 1; i >= 1; i--) {
+    if (String(data[i][1]).trim() !== String(userId).trim()) continue;
+    const rowConfigId = String(data[i][3] || '').trim();
+    const msg = String(data[i][2] || '');
+
+    if (configId) {
+      const matchedById = rowConfigId && rowConfigId === String(configId).trim();
+      const matchedByLegacyName = !rowConfigId && targetName && msg.includes(`[${targetName}]`);
+      if (!matchedById && !matchedByLegacyName) continue;
+    }
+
+    logs.push({
+      timestamp: data[i][0],
+      message: msg,
+      configId: rowConfigId
+    });
+    if (logs.length >= limit) break;
+  }
+
   return { success: true, logs };
 }
 
@@ -260,220 +746,250 @@ function handleGetLogs({ userId }) {
 //  웹훅 테스트
 // =============================================================
 function handleTestWebhook({ userId, configId }) {
-  const sheet = getSheet('ConfigsV2'); if (!sheet) return { success: false, message: 'ConfigsV2 없음' };
-  const data = sheet.getDataRange().getValues();
-  for (let i = 1; i < data.length; i++) {
-    if (String(data[i][0]).trim() !== String(configId).trim()) continue;
-    if (String(data[i][1]).trim() !== String(userId).trim())   continue;
-    const configName = data[i][2], chatWebhook = String(data[i][4]).trim();
-    if (!chatWebhook) return { success: false, message: '웹훅 URL이 등록되지 않았습니다.' };
-    const now = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd HH:mm:ss');
-    const ok  = sendWebhook(chatWebhook, `✅ [Good Alarm 테스트]\n*${configName}* 웹훅 연결 성공!\n시각: ${now}`);
-    appendLog(userId, ok ? `[테스트] [${configName}] 웹훅 연결 성공 ✅` : `[테스트] [${configName}] 웹훅 전송 실패 ❌`);
-    return { success: ok, message: ok ? '구글 챗으로 테스트 메시지를 발송했습니다!' : '웹훅 전송 실패. URL을 확인해주세요.' };
+  const found = findConfigRow(userId, configId);
+  if (!found) return { success: false, message: '프로그램을 찾을 수 없습니다.' };
+
+  const { cfg } = found;
+  if (!cfg.chatWebhook) return { success: false, message: '웹훅 URL이 등록되지 않았습니다.' };
+
+  const now = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
+  const testText = [
+    `✅ *[Good Alarm 연결 테스트]*`,
+    `• 분류: ${cfg.category}`,
+    `• 프로그램명: *${cfg.name}*`,
+    cfg.manager ? `• 담당자: ${cfg.manager}` : '',
+    `• 상태: ${cfg.isActive ? '운영 중' : '일시정지'}`,
+    `• 확인 시각: ${now}`
+  ].filter(Boolean).join('\n');
+
+  const ok = sendWebhook(cfg.chatWebhook, testText);
+  appendLog(
+    userId,
+    ok ? `[테스트] [${cfg.name}] 웹훅 연결 성공 ✅` : `[테스트] [${cfg.name}] 웹훅 전송 실패 ❌`,
+    cfg.configId
+  );
+
+  return {
+    success: ok,
+    message: ok ? '구글 챗으로 테스트 메시지를 발송했습니다!' : '웹훅 전송 실패. URL을 확인해주세요.'
+  };
+}
+
+// =============================================================
+//  ★ 공통 발송 가능 여부 검증 (즉시 알람 & 폴링 100% 동일 규칙)
+// =============================================================
+function shouldSendNow(cfg, todayStr, day, hour) {
+  if (!cfg.isActive) return { ok: false, reason: '일시정지 상태' };
+  if (!cfg.sheetUrl || !cfg.chatWebhook) return { ok: false, reason: 'URL/웹훅 없음' };
+  if (cfg.startDate && todayStr < cfg.startDate) return { ok: false, reason: '시작일 미도래' };
+  if (cfg.endDate && todayStr > cfg.endDate) return { ok: false, reason: '종료일 초과' };
+  if (cfg.weekdaysOnly && (day === 0 || day === 6)) return { ok: false, reason: '주말 제외' };
+  if (cfg.weekdaysOnly && day === 1 && hour < 9) return { ok: false, reason: '월요일 오전 9시 이전 대기' };
+  return { ok: true, reason: '' };
+}
+
+// =============================================================
+//  ★ 공통 미발송 행 순차 발송 엔진
+//  - 주말 누적 응답 누락 방지
+//  - 웹훅 실패 시 행 포인터 고정 (유실 방지)
+//  - 시트 초기화 자동 감지
+// =============================================================
+function processPendingRows(cfgSheet, rowNum, cfg, ds, sourceLabel) {
+  let lastChecked = cfg.lastCheckedRow;
+  const totalRows = ds.getLastRow();
+
+  if (totalRows < lastChecked) {
+    const resetVal = totalRows >= 1 ? 1 : 0;
+    Logger.log(`[${sourceLabel}] [${cfg.name}] ⚠️ 시트 초기화 감지: ${lastChecked} → ${resetVal}`);
+    appendLog(cfg.userId, `[${cfg.name}] ⚠️ 시트 초기화 감지 → 기준 행 자동 재설정`, cfg.configId);
+    cfgSheet.getRange(rowNum, 6).setValue(resetVal);
+    lastChecked = resetVal;
   }
-  return { success: false, message: '설정을 찾을 수 없습니다.' };
+
+  if (totalRows <= Math.max(lastChecked, 1)) {
+    return { sentCount: 0, failedCount: 0, lastCheckedRow: lastChecked };
+  }
+
+  const targetData = ds.getDataRange().getValues();
+  const headers = targetData[0] || [];
+  const startIdx = Math.max(lastChecked, 1); // 0-indexed: index 1 = Sheet Row 2
+
+  let sentCount = 0;
+  let failedCount = 0;
+  let runningApplicants = countNonEmptyDataRows(targetData.slice(0, startIdx));
+
+  for (let r = startIdx; r < targetData.length; r++) {
+    const rowData = targetData[r];
+    const sheetRowNum = r + 1;
+
+    if (!rowData || rowData.every(c => String(c == null ? '' : c).trim() === '')) {
+      lastChecked = sheetRowNum;
+      cfgSheet.getRange(rowNum, 6).setValue(lastChecked);
+      continue;
+    }
+
+    runningApplicants++;
+    const msg = buildMessage(cfg, headers, rowData, runningApplicants, false);
+    const ok = sendWebhook(cfg.chatWebhook, msg);
+
+    if (ok) {
+      sentCount++;
+      lastChecked = sheetRowNum;
+      cfgSheet.getRange(rowNum, 6).setValue(lastChecked);
+      appendLog(cfg.userId, `[${cfg.name}] ${sourceLabel} 성공 (row ${sheetRowNum})\n${msg}`, cfg.configId);
+    } else {
+      failedCount++;
+      appendLog(cfg.userId, `[${cfg.name}] ❌${sourceLabel} 실패 (row ${sheetRowNum}) - 다음 주기에 재시도됩니다.`, cfg.configId);
+      break; // 실패한 행 이후는 유실 방지를 위해 중단하고 다음 폴링에서 재시도
+    }
+  }
+
+  return { sentCount, failedCount, lastCheckedRow: lastChecked };
 }
 
 // =============================================================
 //  ★ 폼 제출 즉시 알람 핸들러
-//  BACKEND_SS_ID로 백엔드에 안전하게 접근 (크로스-시트 버그 해결)
 // =============================================================
 function onFormSubmitHandler(e) {
-  Logger.log('[onFormSubmitHandler] ⚡ 폼 제출 감지!');
-  try {
-    const ss = e.source, srcSheet = e.range.getSheet();
-    const submittedRow = e.range.getRow();
-    const ssId = ss.getId(), srcSheetId = srcSheet.getSheetId();
-    Logger.log(`[onFormSubmitHandler] ssId=${ssId}, sheetId=${srcSheetId}, row=${submittedRow}`);
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(15000)) {
+    Logger.log('[onFormSubmitHandler] Lock 대기 초과 → 1분 폴링 백업에 위임');
+    return;
+  }
 
-    // ★ BACKEND_SS_ID를 통해 백엔드 접근 (핵심 버그픽스)
+  try {
+    if (!e || !e.source || !e.range) return;
+    const ss = e.source;
+    const srcSheet = e.range.getSheet();
+    const ssId = ss.getId();
+    const srcSheetId = srcSheet.getSheetId();
+    Logger.log(`[onFormSubmitHandler] ⚡ 폼 제출 감지! ssId=${ssId}, sheetId=${srcSheetId}, row=${e.range.getRow()}`);
+
     const cfgSheet = getSheet('ConfigsV2');
-    if (!cfgSheet) {
-      Logger.log('[onFormSubmitHandler] ❌ ConfigsV2 없음 → reinstallAllTriggers 실행 필요!');
+    if (!cfgSheet || cfgSheet.getLastRow() < 2) {
+      Logger.log('[onFormSubmitHandler] ❌ ConfigsV2 없음 → reinstallAllTriggers 실행 필요');
       return;
     }
 
-    const cfgData  = cfgSheet.getDataRange().getValues();
-    const TZ       = 'Asia/Seoul';
-    const nowKstStr = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
-    const todayStr  = nowKstStr.substring(0, 10);
-    const day       = new Date(nowKstStr.replace(/-/g, '/')).getDay(); // Safe parsing
+    const cfgData = cfgSheet.getDataRange().getValues();
+    const { todayStr, day, hour } = getNowKstParts();
 
     for (let i = 1; i < cfgData.length; i++) {
-      const configName  = cfgData[i][2];
-      const sheetUrl    = String(cfgData[i][3] || '').trim();
-      const chatWebhook = String(cfgData[i][4] || '').trim();
-      const userId      = cfgData[i][1];
-      const startDate   = fmtDate(cfgData[i][6], TZ);
-      const endDate     = fmtDate(cfgData[i][7], TZ);
-      const weekdays    = cfgData[i][8] === true || String(cfgData[i][8]).toLowerCase() === 'true';
+      const cfg = parseConfigRow(cfgData[i]);
+      if (!cfg.sheetUrl) continue;
 
-      if (!sheetUrl || !chatWebhook)                    { Logger.log(`  [${configName}] URL/웹훅 없음`); continue; }
-      if (startDate && todayStr < startDate)             { Logger.log(`  [${configName}] 시작일 미도래`); continue; }
-      if (endDate   && todayStr > endDate)               { Logger.log(`  [${configName}] 종료일 초과`); continue; }
-      if (weekdays  && (day === 0 || day === 6))         { Logger.log(`  [${configName}] 주말 제외`); continue; }
+      // URL에서 스프레드시트 ID를 즉시 추출하여 불일치 시 조용히 스킵 (성능 향상 + 오탐 로그 제거)
+      const cfgSsId = extractSpreadsheetId(cfg.sheetUrl);
+      if (cfgSsId !== ssId) continue;
 
-      // 스프레드시트 및 시트 매칭
-      try {
-        if (SpreadsheetApp.openByUrl(sheetUrl).getId() !== ssId) { 
-          Logger.log(`  [${configName}] ssId 불일치`); 
-          appendLog(userId, `[${configName}] ⚠️ 폼 제출 감지! 하지만 현재 등록된 스프레드시트 URL 주소가 폼 제출이 일어나고 있는 시트와 다릅니다. 목록을 확인해주세요.`);
-          continue; 
-        }
-        const gidMatches = [...sheetUrl.matchAll(/[?&#]gid=([0-9]+)/g)];
-        if (gidMatches.length > 0) {
-          const cfgGid = parseInt(gidMatches[gidMatches.length - 1][1], 10);
-          if (srcSheetId !== cfgGid) { 
-            Logger.log(`  [${configName}] GID 불일치`); 
-            appendLog(userId, `[${configName}] ⚠️ 폼 데이터 감지됨. 하지만 등록된 시트 탭(GID)과 실제 폼이 기록된 시트 탭이 다릅니다. 발송이 무시됩니다.`);
-            continue; 
-          }
-        }
-      } catch (ex) { 
-        Logger.log(`  [${configName}] 매칭오류: ${ex.message}`); 
-        appendLog(userId, `[${configName}] ⚠️ 시트 매칭 오류: ${ex.message}`);
-        continue; 
-      }
+      // 동일 스프레드시트 내 탭(GID) 확인
+      const cfgGid = extractGid(cfg.sheetUrl);
+      if (cfgGid !== null && cfgGid !== srcSheetId) continue;
 
-      // 데이터 읽기 및 발송
-      const lastCol = srcSheet.getLastColumn();
-      const headers = srcSheet.getRange(1, 1, 1, lastCol).getValues()[0];
-      const rowData = srcSheet.getRange(submittedRow, 1, 1, lastCol).getValues()[0];
-
-      if (!rowData || rowData.every(c => String(c).trim() === '')) { Logger.log(`  [${configName}] 빈 행`); continue; }
-
-      const msg = buildMessage(configName, headers, rowData);
-      const ok  = sendWebhook(chatWebhook, msg);
-      Logger.log(`[onFormSubmitHandler] [${configName}] ${ok ? '✅ 성공' : '❌ 실패'}`);
-      appendLog(userId, ok
-        ? `[${configName}] ⚡즉시 발송 성공 (row ${submittedRow})\n${msg}`
-        : `[${configName}] ❌즉시 발송 실패 (row ${submittedRow})`);
-      cfgSheet.getRange(i + 1, 6).setValue(srcSheet.getLastRow());
-    }
-  } catch (ex) { Logger.log('[onFormSubmitHandler] 예외: ' + ex.stack); }
-}
-
-// =============================================================
-//  ★ 1분 폴링 백업 알람
-//  - 시트 초기화 감지(totalRows < lastChecked → 리셋) 포함
-//  - 빈 행 건너뜀 처리
-// =============================================================
-function checkAndSendAlarms() {
-  Logger.log('[polling] 시작 v5.6');
-  const sheet = getSheet('ConfigsV2');
-  if (!sheet || sheet.getLastRow() < 2) { Logger.log('[polling] 설정 없음'); return; }
-
-  const data     = sheet.getDataRange().getValues();
-  const TZ       = 'Asia/Seoul';
-  const nowKstStr = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
-  const todayStr  = nowKstStr.substring(0, 10);
-  const safeDate  = new Date(nowKstStr.replace(/-/g, '/'));
-  const day = safeDate.getDay(), hour = safeDate.getHours();
-
-  // 폼 트리거 자동 검증·재설치
-  try {
-    const allTriggers = ScriptApp.getProjectTriggers();
-    for (let i = 1; i < data.length; i++) {
-      const sheetUrl = String(data[i][3] || '').trim(), existingId = String(data[i][9] || '').trim();
-      if (!sheetUrl) continue;
-      const isActive = existingId && allTriggers.some(t => t.getUniqueId() === existingId);
-      if (!isActive) {
-        const newId = installFormTrigger(sheetUrl);
-        if (newId) { sheet.getRange(i + 1, 10).setValue(newId); Logger.log(`✅ [${data[i][2]}] 트리거 재설치: ${newId}`); }
-      }
-    }
-  } catch (ex) { Logger.log('[polling] 트리거검증 오류: ' + ex.message); }
-
-  // 누락 데이터 발송
-  for (let i = 1; i < data.length; i++) {
-    const userId = data[i][1], configName = data[i][2];
-    const sheetUrl = String(data[i][3] || '').trim(), chatWebhook = String(data[i][4] || '').trim();
-    let   lastChecked = parseInt(data[i][5]) || 0;
-    const startDate = fmtDate(data[i][6], TZ), endDate = fmtDate(data[i][7], TZ);
-    const weekdays  = data[i][8] === true || String(data[i][8]).toLowerCase() === 'true';
-
-    try {
-      if (!sheetUrl || !chatWebhook)                continue;
-      if (startDate && todayStr < startDate)         continue;
-      if (endDate   && todayStr > endDate)           continue;
-      if (weekdays  && (day === 0 || day === 6))     continue;
-      if (weekdays  && day === 1 && hour < 9)        continue;
-
-      const ds        = getTargetSheet(sheetUrl);
-      const totalRows = ds.getLastRow();
-
-      // ★ 시트 초기화 감지 → lastChecked 리셋
-      if (totalRows < lastChecked) {
-        Logger.log(`[polling] [${configName}] ⚠️ 시트 초기화! ${lastChecked}→0 리셋`);
-        appendLog(userId, `[${configName}] ⚠️ 시트 초기화 감지 → lastCheckedRow 리셋`);
-        sheet.getRange(i + 1, 6).setValue(0);
-        lastChecked = 0;
-      }
-
-      if (totalRows <= lastChecked) {
+      const gate = shouldSendNow(cfg, todayStr, day, hour);
+      if (!gate.ok) {
+        Logger.log(`  [${cfg.name}] 발송 보류 (${gate.reason})`);
         continue;
       }
 
-      Logger.log(`[polling] [${configName}] ★ 신규 감지! (${lastChecked + 1}~${totalRows}행)`);
-      const targetData = ds.getDataRange().getValues();
-      const headers    = targetData[0] || [];
-      let   sentCount  = 0;
-      const startIdx   = Math.max(lastChecked, 1); // 헤더(0번) 건너뜀
-
-      for (let r = startIdx; r < targetData.length; r++) {
-        const rowData = targetData[r];
-        if (!rowData || rowData.every(c => String(c).trim() === '')) {
-          Logger.log(`[polling] [${configName}] row ${r + 1} 빈 행 건너뜀`);
-          continue;
-        }
-        const msg = buildMessage(configName, headers, rowData);
-        const ok  = sendWebhook(chatWebhook, msg);
-        Logger.log(`[polling] [${configName}] row ${r + 1} ${ok ? '✅' : '❌'}`);
-        appendLog(userId, ok
-          ? `[${configName}] 📋폴링 발송 성공 (row ${r + 1})\n${msg}`
-          : `[${configName}] ❌폴링 발송 실패 (row ${r + 1})`);
-        if (ok) sentCount++;
-      }
-      sheet.getRange(i + 1, 6).setValue(totalRows);
-      Logger.log(`[polling] [${configName}] 완료. ${sentCount}건 발송.`);
-    } catch (ex) {
-      Logger.log(`[polling] [${configName}] 예외: ${ex.stack || ex.message}`);
-      appendLog(userId, `[${configName}] ❌오류: ${ex.message}`);
+      const result = processPendingRows(cfgSheet, i + 1, cfg, srcSheet, '⚡즉시 발송');
+      Logger.log(`[onFormSubmitHandler] [${cfg.name}] 완료: 성공 ${result.sentCount}건, 실패 ${result.failedCount}건`);
     }
+  } catch (ex) {
+    Logger.log('[onFormSubmitHandler] 예외: ' + (ex.stack || ex.message));
+  } finally {
+    lock.releaseLock();
   }
-  Logger.log('[polling] 종료');
+}
+
+// =============================================================
+//  ★ 1분 폴링 백업 알람 (주말 누적분 일괄 발송 & 트리거 자가 복구)
+// =============================================================
+function checkAndSendAlarms() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    Logger.log('[polling] Lock 사용 중 - 다음 분으로 스킵');
+    return;
+  }
+
+  try {
+    const sheet = getSheet('ConfigsV2');
+    if (!sheet || sheet.getLastRow() < 2) return;
+
+    const data = sheet.getDataRange().getValues();
+    const { todayStr, day, hour } = getNowKstParts();
+
+    // 폼 트리거 자동 검증·재설치 (활성 프로그램 기준)
+    try {
+      const allTriggers = ScriptApp.getProjectTriggers();
+      for (let i = 1; i < data.length; i++) {
+        const cfg = parseConfigRow(data[i]);
+        if (!cfg.sheetUrl || !cfg.isActive) continue;
+        const isActiveTrigger = cfg.formTriggerId && allTriggers.some(t => t.getUniqueId() === cfg.formTriggerId);
+        if (!isActiveTrigger) {
+          const newId = installFormTrigger(cfg.sheetUrl);
+          if (newId) {
+            sheet.getRange(i + 1, 10).setValue(newId);
+            Logger.log(`✅ [${cfg.name}] 폼 트리거 자동 복구: ${newId}`);
+          }
+        }
+      }
+    } catch (ex) { Logger.log('[polling] 트리거검증 오류: ' + ex.message); }
+
+    // 미처리 신청자 발송
+    const ssCache = {};
+    for (let i = 1; i < data.length; i++) {
+      const cfg = parseConfigRow(data[i]);
+      const gate = shouldSendNow(cfg, todayStr, day, hour);
+      if (!gate.ok) continue;
+
+      try {
+        const ds = getTargetSheetCached(cfg.sheetUrl, ssCache);
+        const result = processPendingRows(sheet, i + 1, cfg, ds, '📋폴링 발송');
+        if (result.sentCount > 0 || result.failedCount > 0) {
+          Logger.log(`[polling] [${cfg.name}] 성공 ${result.sentCount}건, 실패 ${result.failedCount}건`);
+        }
+      } catch (ex) {
+        Logger.log(`[polling] [${cfg.name}] 예외: ${ex.stack || ex.message}`);
+        appendLog(cfg.userId, `[${cfg.name}] ❌폴링 오류: ${ex.message}`, cfg.configId);
+      }
+    }
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 // =============================================================
 //  ★★★ 배포 후 반드시 실행! reinstallAllTriggers
-//  BACKEND_SS_ID 저장 + 폴링 + 폼트리거 전체 재설치
 // =============================================================
 function reinstallAllTriggers() {
-  setup(); // ★ BACKEND_SS_ID 저장
+  setup();
 
   ScriptApp.getProjectTriggers().forEach(t => {
     if (t.getHandlerFunction() === 'checkAndSendAlarms') ScriptApp.deleteTrigger(t);
   });
   ScriptApp.newTrigger('checkAndSendAlarms').timeBased().everyMinutes(1).create();
   PropertiesService.getScriptProperties().setProperty('pollingChecked', '0');
-  Logger.log('✅ 폴링 트리거 재설치');
+  Logger.log('✅ 폴링 트리거 재설치 완료');
 
   const sheet = getSheet('ConfigsV2');
   if (sheet && sheet.getLastRow() > 1) {
     const data = sheet.getDataRange().getValues();
+    // 기존 폼 트리거 정리 후 중복 없이 재설치
+    ScriptApp.getProjectTriggers().forEach(t => {
+      if (t.getHandlerFunction() === 'onFormSubmitHandler') ScriptApp.deleteTrigger(t);
+    });
     for (let i = 1; i < data.length; i++) {
-      const sheetUrl = String(data[i][3] || '').trim(), oldId = String(data[i][9] || '').trim();
+      const sheetUrl = String(data[i][3] || '').trim();
       if (!sheetUrl) continue;
-      if (oldId) removeFormTrigger(oldId);
       const newId = installFormTrigger(sheetUrl);
       sheet.getRange(i + 1, 10).setValue(newId || '');
-      Logger.log(`✅ [${data[i][2]}] 폼트리거: ${newId || '실패'}`);
+      Logger.log(`✅ [${data[i][2]}] 폼 트리거: ${newId || '실패'}`);
     }
   }
 
   const backendId = PropertiesService.getScriptProperties().getProperty('BACKEND_SS_ID');
-  Logger.log(`✅ reinstallAllTriggers 완료. BACKEND_SS_ID=${backendId}`);
+  Logger.log(`✅ reinstallAllTriggers v${GAS_VERSION} 완료. BACKEND_SS_ID=${backendId}`);
 }
 function setupTrigger() { reinstallAllTriggers(); }
 
@@ -481,24 +997,26 @@ function setupTrigger() { reinstallAllTriggers(); }
 //  진단 (GAS 에디터에서 실행)
 // =============================================================
 function diagnosisAll() {
-  Logger.log('=== Good Alarm v5.6 진단 ===');
-  Logger.log(`시각: ${Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd HH:mm:ss')}`);
+  Logger.log(`=== Good Alarm v${GAS_VERSION} 진단 ===`);
+  Logger.log(`시각: ${Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss')}`);
   Logger.log(`BACKEND_SS_ID: ${PropertiesService.getScriptProperties().getProperty('BACKEND_SS_ID') || '❌ 미설정!'}`);
   const triggers = ScriptApp.getProjectTriggers();
   Logger.log(`폴링트리거: ${triggers.filter(t => t.getHandlerFunction() === 'checkAndSendAlarms').length}개`);
   const formTrig = triggers.filter(t => t.getHandlerFunction() === 'onFormSubmitHandler');
   Logger.log(`폼트리거: ${formTrig.length}개`);
   formTrig.forEach((t, i) => Logger.log(`  [${i}] src=${t.getTriggerSourceId()}`));
+
   const sheet = getSheet('ConfigsV2');
   if (!sheet) { Logger.log('❌ ConfigsV2 없음'); return; }
   const data = sheet.getDataRange().getValues();
   for (let i = 1; i < data.length; i++) {
-    const sheetUrl = String(data[i][3] || '').trim(), lastChecked = parseInt(data[i][5]) || 0;
-    Logger.log(`\n[${i}] ${data[i][2]}: webhook=${data[i][4] ? '✅' : '❌'}, lastChecked=${lastChecked}`);
-    if (sheetUrl) {
+    const cfg = parseConfigRow(data[i]);
+    Logger.log(`\n[${i}] [${cfg.category}] ${cfg.name} (${cfg.isActive ? '운영중' : '일시정지'}): webhook=${cfg.chatWebhook ? '✅' : '❌'}, lastChecked=${cfg.lastCheckedRow}, 정원=${cfg.capacity || '무제한'}`);
+    if (cfg.sheetUrl) {
       try {
-        const tot = getTargetSheet(sheetUrl).getLastRow();
-        Logger.log(`  시트: ${tot}행, 미처리: ${Math.max(0, tot - lastChecked)}행 ${tot < lastChecked ? '⚠️시트초기화필요' : ''}`);
+        const ds = getTargetSheet(cfg.sheetUrl);
+        const tot = ds.getLastRow();
+        Logger.log(`  시트[${ds.getName()}]: ${tot}행, 미처리: ${Math.max(0, tot - cfg.lastCheckedRow)}행`);
       } catch (ex) { Logger.log(`  시트접근오류: ${ex.message}`); }
     }
   }
@@ -508,47 +1026,141 @@ function diagnosisAll() {
 // =============================================================
 //  공통 유틸
 // =============================================================
-function getTargetSheet(url) {
-  const ss = SpreadsheetApp.openByUrl(url);
-  const gidMatches = [...url.matchAll(/[?&#]gid=([0-9]+)/g)];
-  if (gidMatches.length > 0) {
-    const gid = parseInt(gidMatches[gidMatches.length - 1][1], 10);
+function findConfigRow(userId, configId) {
+  const sheet = getSheet('ConfigsV2');
+  if (!sheet || sheet.getLastRow() < 2) return null;
+  const data = sheet.getDataRange().getValues();
+  for (let i = 1; i < data.length; i++) {
+    if (String(data[i][0]).trim() === String(configId).trim() &&
+        String(data[i][1]).trim() === String(userId).trim()) {
+      return { sheet, rowNum: i + 1, cfg: parseConfigRow(data[i]) };
+    }
+  }
+  return null;
+}
+
+function getNowKstParts() {
+  const nowKstStr = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
+  const todayStr = nowKstStr.substring(0, 10);
+  const safeDate = new Date(nowKstStr.replace(/-/g, '/'));
+  return { nowKstStr, todayStr, day: safeDate.getDay(), hour: safeDate.getHours() };
+}
+
+function extractSpreadsheetId(url) {
+  const match = String(url || '').match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  return match ? match[1] : '';
+}
+
+function extractGid(url) {
+  const matches = [...String(url || '').matchAll(/[?&#]gid=([0-9]+)/g)];
+  if (matches.length === 0) return null;
+  return parseInt(matches[matches.length - 1][1], 10);
+}
+
+function getTargetSheetFromSs(ss, url) {
+  const gid = extractGid(url);
+  if (gid !== null) {
     const found = ss.getSheets().find(s => s.getSheetId() === gid);
     if (found) return found;
   }
   return ss.getSheets()[0];
 }
 
-function buildMessage(configName, headers, rowData) {
-  const lines = [`*[${configName || '새 알림'}]* 🔔 새로운 응답이 등록되었습니다!`, ''];
+function getTargetSheet(url) {
+  const ss = SpreadsheetApp.openByUrl(url);
+  return getTargetSheetFromSs(ss, url);
+}
+
+function getTargetSheetCached(url, ssCache) {
+  const ssId = extractSpreadsheetId(url);
+  if (ssId && ssCache[ssId]) {
+    return getTargetSheetFromSs(ssCache[ssId], url);
+  }
+  const ss = SpreadsheetApp.openByUrl(url);
+  if (ssId) ssCache[ssId] = ss;
+  return getTargetSheetFromSs(ss, url);
+}
+
+function countNonEmptyDataRows(values) {
+  let count = 0;
+  for (let r = 1; r < values.length; r++) {
+    const row = values[r];
+    if (row && row.some(c => String(c == null ? '' : c).trim() !== '')) count++;
+  }
+  return count;
+}
+
+function formatCellValue(val, tz) {
+  if (val === null || val === undefined) return '';
+  if (val instanceof Date) {
+    const formatted = Utilities.formatDate(val, tz, 'yyyy-MM-dd HH:mm:ss');
+    return formatted.endsWith(' 00:00:00') ? formatted.substring(0, 10) : formatted;
+  }
+  return String(val);
+}
+
+function buildMessage(cfg, headers, rowData, currentApplicantCount, isResend) {
+  const prefix = isResend ? '🔁 [재발송] ' : '🔔 ';
+  const catLabel = cfg.category ? `[${cfg.category}] ` : '';
+  const lines = [
+    `${prefix}*${catLabel}${cfg.name || '새 알림'}* 새로운 신청자가 등록되었습니다!`
+  ];
+
+  if (currentApplicantCount > 0) {
+    if (cfg.capacity > 0) {
+      let capStatus = '';
+      if (currentApplicantCount === cfg.capacity) capStatus = ' 🎯 *정원 마감!*';
+      else if (currentApplicantCount > cfg.capacity) capStatus = ' 🚨 *정원 초과!*';
+      lines.push(`👥 신청 현황: *${currentApplicantCount}명 / 정원 ${cfg.capacity}명*${capStatus}`);
+    } else {
+      lines.push(`👥 누적 신청자: *${currentApplicantCount}명*`);
+    }
+  }
+
+  if (cfg.customMessage) {
+    lines.push(`📌 ${cfg.customMessage}`);
+  }
+
+  lines.push('');
+
   for (let c = 0; c < headers.length; c++) {
     const key = String(headers[c] || '').trim();
-    if (key) lines.push(`${key}: ${rowData[c] != null ? String(rowData[c]) : ''}`);
+    if (!key) continue;
+    const val = formatCellValue(rowData[c], TZ);
+    lines.push(`• ${key}: ${val}`);
   }
+
   return lines.join('\n');
 }
 
 function sendWebhook(url, text) {
   if (!url) return false;
   try {
-    const res  = UrlFetchApp.fetch(url.trim(), {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      payload: JSON.stringify({ text }), muteHttpExceptions: true
+    const res = UrlFetchApp.fetch(url.trim(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      payload: JSON.stringify({ text }),
+      muteHttpExceptions: true
     });
     const code = res.getResponseCode();
-    if (code < 200 || code >= 300) Logger.log(`[sendWebhook] HTTP ${code}: ${res.getContentText().substring(0, 200)}`);
+    if (code < 200 || code >= 300) {
+      Logger.log(`[sendWebhook] HTTP ${code}: ${res.getContentText().substring(0, 200)}`);
+    }
     return code >= 200 && code < 300;
-  } catch (ex) { Logger.log(`[sendWebhook] 예외: ${ex.message}`); return false; }
+  } catch (ex) {
+    Logger.log(`[sendWebhook] 예외: ${ex.message}`);
+    return false;
+  }
 }
 
-function appendLog(userId, message) {
+function appendLog(userId, message, configId) {
   const sheet = getSheet('Logs');
-  if (sheet) sheet.appendRow([new Date().toISOString(), userId, message]);
+  if (sheet) sheet.appendRow([new Date().toISOString(), userId, message, configId || '']);
 }
 
-function fmtDate(val, TZ) {
+function fmtDate(val, tz) {
   if (!val) return '';
-  if (val instanceof Date) return Utilities.formatDate(val, TZ, 'yyyy-MM-dd');
+  if (val instanceof Date) return Utilities.formatDate(val, tz, 'yyyy-MM-dd');
   return String(val).split('T')[0];
 }
 

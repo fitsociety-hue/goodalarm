@@ -1,16 +1,45 @@
-# React + Vite
+# Good Alarm (v6.0)
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+강동어울림복지관 **교육·프로그램·행사 신청자 자동 알람 및 개별 관리 시스템**입니다.  
+구글 설문조사(Google Forms)를 통해 신청자가 등록되어 구글 스프레드시트에 저장되면, 실시간 트리거(`onFormSubmit`)와 1분 폴링 백업으로 신규 신청자를 감지하여 구글 챗(Google Chat)으로 자동 알림을 발송합니다.
 
-Currently, two official plugins are available:
+## 주요 기능 (v6.0)
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+### 1. 프로그램 · 교육 · 행사 생성 및 통합 대시보드
+- **분류별 관리**: `교육`, `프로그램`, `행사`, `기타` 카테고리로 구분하여 생성 및 필터링
+- **운영 상태 자동 판별**: `운영 중`, `모집예정`, `일시정지`, `정원마감`, `정원초과`, `기간만료`
+- **실시간 현황 KPI**: 전체 프로그램 수, 운영 중 프로그램, 누적 신청자 수, 최근 알람 성공/오류 건수
+- **검색 및 필터**: 프로그램명·담당자·설명 검색, 분류 필터, 상태 탭별 조회
+- **빠른 제어**: 알람 일시정지/재개 토글, 웹훅 연결 테스트, 구글 설문 신청 링크 원클릭 복사
 
-## React Compiler
+### 2. 개별 프로그램 상세 관리 (`/program/:configId`)
+- **모집 현황 및 정원 관리**: 신청자 수, 정원 대비 달성률 프로그레스바, 잔여석 / 정원 초과 표시
+- **신청자 명단 실시간 조회**: 연동된 구글 스프레드시트의 신청자 목록을 검색·정렬하여 확인
+- **발송 상태 확인 및 개별 재발송**: 각 신청자의 알림 발송 완료/미발송 상태 확인 및 개별 재발송 지원
+- **수동 동기화 & 미발송 일괄 발송**: 미처리 신규 신청자를 즉시 확인하고 구글 챗으로 발송
+- **엑셀(CSV) 다운로드**: UTF-8 BOM 포함 CSV 내보내기 (한글 엑셀 호환)
+- **개별 알람 기록 & 메시지 미리보기**: 해당 프로그램만의 알림 로그 및 구글 챗 메시지 실시간 미리보기
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+### 3. 백엔드 안정성 (Google Apps Script v6.0)
+- **동시성 제어 (`LockService`)**: 즉시 트리거와 1분 폴링 동시 실행 시 중복 발송 방지
+- **주말 누적 응답 누락 방지**: 평일 전용 옵션 사용 시 주말 및 월요일 오전 9시 이전 접수 건을 누락 없이 순차 일괄 발송
+- **웹훅 실패 시 유실 방지**: 발송 실패 시 기준 행(`lastCheckedRow`)을 고정하여 다음 주기에서 자동 재시도
+- **기존 데이터 100% 호환**: 기존 v5 `ConfigsV2` / `Logs` 시트에 확장 컬럼 자동 마이그레이션
 
-## Expanding the ESLint configuration
+---
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+## GAS 백엔드 v6.0 배포 방법
+
+1. Google Apps Script 편집기에 [`gas_backend/Code.gs`](gas_backend/Code.gs) 전체 코드를 붙여넣고 저장(`Ctrl+S`)합니다.
+2. **배포 → 배포 관리 → 수정(✏️) → 새 버전 → 배포** 후 웹 앱 URL(`/exec`)을 복사합니다.
+3. GAS 편집기 상단 함수 선택에서 **`reinstallAllTriggers`** 를 선택해 1회 실행합니다. (시트 스키마 자동 확장 및 트리거 재설치)
+4. 웹 대시보드 상단 안내 배너(또는 로그인 화면의 `GAS API URL 설정`)에 새 배포 URL을 저장합니다.
+
+## 로컬 개발 실행
+
+```bash
+npm install
+npm run dev
+npm run lint
+npm run build
+```
