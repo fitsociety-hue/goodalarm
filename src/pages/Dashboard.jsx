@@ -11,7 +11,7 @@ import {
 import {
   LogOut, RefreshCw, Bell, Activity, Plus, Edit2, Trash2, Calendar, Zap, Wifi,
   AlertTriangle, Check, Clock, Search, FolderKanban, Users, Play, Pause,
-  ArrowRight, Link2, CheckCircle2, UserCheck,
+  ArrowRight, Link2, CheckCircle2, UserCheck, Settings,
 } from 'lucide-react';
 
 export default function Dashboard() {
@@ -26,6 +26,7 @@ export default function Dashboard() {
 
   const [gasOutdated, setGasOutdated] = useState(false);
   const [gasVersion, setGasVersion] = useState(null);
+  const [showGasSettings, setShowGasSettings] = useState(false);
   const [gasUrlInput, setGasUrlInput] = useState('');
   const [urlSaved, setUrlSaved] = useState(false);
 
@@ -266,14 +267,15 @@ export default function Dashboard() {
   if (!user) return null;
 
   return (
-    <div className="container animate-fade-in">
-      {/* ── 토스트 메시지 ── */}
+    <>
+      {/* ── 토스트 메시지 (뷰포트 고정) ── */}
       {message.text && (
         <div className={`toast-banner ${message.type === 'error' ? 'toast-error' : 'toast-success'}`}>
           {message.text}
         </div>
       )}
 
+      <div className="container animate-fade-in">
       {/* ── 헤더 ── */}
       <header className="glass-panel" style={{
         display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center',
@@ -289,11 +291,42 @@ export default function Dashboard() {
           <button onClick={() => navigate('/config')} className="btn">
             <Plus size={17} /> 새 프로그램 만들기
           </button>
+          <button onClick={() => setShowGasSettings((v) => !v)} className="btn btn-secondary" title="GAS 백엔드 배포 URL 설정">
+            <Settings size={16} /> GAS 설정
+          </button>
           <button onClick={logout} className="btn btn-secondary">
             <LogOut size={16} /> 로그아웃
           </button>
         </div>
       </header>
+
+      {/* ── 수동 GAS 연결 URL 설정 패널 ── */}
+      {showGasSettings && !gasOutdated && (
+        <div className="glass-panel" style={{ marginBottom: '1.5rem', padding: '1.15rem 1.4rem', border: '1px solid #C7D2FE' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.65rem' }}>
+            <strong style={{ color: 'var(--primary)', fontSize: '0.95rem' }}>
+              ⚙️ GAS 백엔드 웹 앱 URL 설정 {gasVersion ? `(연결됨: v${(gasVersion / 10).toFixed(1)})` : ''}
+            </strong>
+            <button onClick={() => setShowGasSettings(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', fontSize: '1.15rem' }} aria-label="닫기">✕</button>
+          </div>
+          <p style={{ fontSize: '0.82rem', marginBottom: '0.65rem' }}>
+            Google Apps Script를 새로 배포한 경우 <code>https://script.google.com/macros/s/.../exec</code> 주소를 여기에 저장하세요.
+          </p>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <input
+              type="text"
+              value={gasUrlInput}
+              onChange={(e) => { setGasUrlInput(e.target.value); setUrlSaved(false); }}
+              placeholder="https://script.google.com/macros/s/.../exec"
+              className="input-field"
+              style={{ flex: 1, minWidth: '240px', fontSize: '0.82rem', padding: '0.55rem 0.75rem' }}
+            />
+            <button onClick={saveGasUrl} className="btn btn-sm" style={{ background: urlSaved ? '#059669' : 'var(--primary)' }}>
+              {urlSaved ? <><Check size={14} /> 저장됨!</> : 'URL 저장 및 확인'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* ── GAS v6.0 배포 안내 배너 ── */}
       {gasOutdated && (
@@ -714,8 +747,9 @@ export default function Dashboard() {
           </div>
         </section>
       </div>
+      </div>
 
-      {/* ── 삭제 확인 모달 ── */}
+      {/* ── 삭제 확인 모달 (뷰포트 고정) ── */}
       {isDeleteModalOpen && targetToDelete && (
         <div className="modal-backdrop">
           <div className="glass-panel animate-fade-in" style={{ width: '420px', maxWidth: '100%', textAlign: 'center', background: 'white' }}>
@@ -732,6 +766,6 @@ export default function Dashboard() {
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }

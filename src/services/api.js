@@ -22,7 +22,16 @@ export const apiCall = async (payload) => {
       body: JSON.stringify(payload),
     });
     if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-    return await response.json();
+    const rawText = await response.text();
+    try {
+      return JSON.parse(rawText);
+    } catch {
+      console.error('Non-JSON API Response:', rawText.slice(0, 200));
+      return {
+        success: false,
+        message: 'GAS 서버 응답 형식이 올바르지 않습니다. GAS 배포 URL(/exec) 및 배포 권한(모든 사용자)을 확인해주세요.',
+      };
+    }
   } catch (error) {
     console.error('API Call Error:', error, 'URL:', BASE_URL);
     if (error.message === 'Failed to fetch') {

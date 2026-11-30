@@ -293,13 +293,15 @@ export default function ProgramDetail() {
   );
 
   return (
-    <div className="container animate-fade-in">
-      {/* ── 토스트 메시지 ── */}
+    <>
+      {/* ── 토스트 메시지 (뷰포트 고정) ── */}
       {message.text && (
         <div className={`toast-banner ${message.type === 'error' ? 'toast-error' : 'toast-success'}`}>
           {message.text}
         </div>
       )}
+
+      <div className="container animate-fade-in">
 
       {/* ── 상단 네비게이션 ── */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '1rem' }}>
@@ -694,8 +696,9 @@ export default function ProgramDetail() {
           </div>
         )}
       </section>
+      </div>
 
-      {/* ── 삭제 확인 모달 ── */}
+      {/* ── 삭제 확인 모달 (뷰포트 고정) ── */}
       {isDeleteModalOpen && (
         <div className="modal-backdrop">
           <div className="glass-panel animate-fade-in" style={{ width: '420px', maxWidth: '100%', textAlign: 'center', background: 'white' }}>
@@ -712,6 +715,6 @@ export default function ProgramDetail() {
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }

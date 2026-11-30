@@ -173,6 +173,41 @@ body {
   box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.14);
 }
 
+.input-field.input-error {
+  border-color: #DC2626;
+  background: #FEF2F2;
+}
+
+.input-field.input-error:focus {
+  border-color: #DC2626;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.15);
+}
+
+.field-error-text {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.35rem;
+  color: #B91C1C;
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1.45;
+  margin-top: 0.2rem;
+}
+
+.form-error-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  padding: 0.9rem 1rem;
+  border-radius: 10px;
+  background: #FEF2F2;
+  border: 1px solid #FECACA;
+  color: #B91C1C;
+  font-size: 0.88rem;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
 textarea.input-field {
   resize: vertical;
   min-height: 84px;
@@ -494,19 +529,29 @@ textarea.input-field {
   margin-bottom: 1.1rem;
 }
 
-/* Animations */
+/* Animations (transform 미사용 → position: fixed 요소의 뷰포트 기준 고정 보장) */
 @keyframes fadeIn {
-  from { opacity: 0; transform: translateY(8px); }
-  to { opacity: 1; transform: translateY(0); }
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
 }
 
 .animate-fade-in {
-  animation: fadeIn 0.35s ease-out forwards;
+  animation: fadeIn 0.3s ease-out;
 }
 
 @keyframes spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+  from {
+    transform: rotate(0deg);
+  }
+
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .spin-icon {
@@ -514,35 +559,53 @@ textarea.input-field {
 }
 
 /* Typography */
-h1 { font-size: 1.75rem; font-weight: 700; margin-bottom: 0.35rem; }
-h2 { font-size: 1.25rem; font-weight: 700; }
-p { color: var(--text-muted); line-height: 1.5; }
+h1 {
+  font-size: 1.75rem;
+  font-weight: 700;
+  margin-bottom: 0.35rem;
+}
+
+h2 {
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+
+p {
+  color: var(--text-muted);
+  line-height: 1.5;
+}
 
 /* Responsive */
 @media (max-width: 1024px) {
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+
   .dashboard-grid {
     grid-template-columns: 1fr;
   }
+
   .detail-summary-grid {
     grid-template-columns: 1fr;
   }
 }
 
 @media (max-width: 640px) {
+
   .container,
   .container-narrow {
     padding: 1rem;
   }
+
   .glass-panel {
     padding: 1.2rem;
   }
+
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 0.75rem;
   }
+
   .form-grid-2 {
     grid-template-columns: 1fr;
   }

@@ -274,7 +274,15 @@ function parseConfigRow(row) {
 
 function validateConfigInput({ name, sheetUrl, chatWebhook, startDate, endDate }) {
   if (!String(name || '').trim()) return '프로그램/교육 이름을 입력해주세요.';
-  if (!String(sheetUrl || '').trim() || !String(sheetUrl).includes('docs.google.com/spreadsheets')) {
+  const cleanSheetUrl = String(sheetUrl || '').trim();
+  if (!cleanSheetUrl) return '구글 스프레드시트 URL을 입력해주세요.';
+  if (cleanSheetUrl.includes('script.google.com')) {
+    return 'GAS 웹 앱 URL이 아닌 구글 스프레드시트 URL(docs.google.com/spreadsheets/d/...)을 입력해주세요.';
+  }
+  if (cleanSheetUrl.includes('docs.google.com/forms') || cleanSheetUrl.includes('forms.gle')) {
+    return '구글 설문지 링크가 아닌 응답이 저장되는 구글 스프레드시트 URL을 입력해주세요.';
+  }
+  if (!cleanSheetUrl.includes('docs.google.com/spreadsheets')) {
     return '올바른 구글 스프레드시트 URL을 입력해주세요.';
   }
   if (!String(chatWebhook || '').trim() || !String(chatWebhook).startsWith('https://')) {
@@ -349,6 +357,9 @@ function handleAddConfig(payload) {
   if (validationErr) return { success: false, message: validationErr };
 
   const sheet = getSheet('ConfigsV2');
+  if (!sheet) {
+    return { success: false, message: '백엔드 시트(ConfigsV2)에 접근할 수 없습니다. GAS 편집기에서 reinstallAllTriggers를 실행해주세요.' };
+  }
   const cleanSheetUrl = String(sheetUrl).trim();
   let lastCheckedRow = 0;
   let formTriggerId = '';
@@ -411,6 +422,9 @@ function handleUpdateConfig(payload) {
   if (validationErr) return { success: false, message: validationErr };
 
   const sheet = getSheet('ConfigsV2');
+  if (!sheet) {
+    return { success: false, message: '백엔드 시트(ConfigsV2)에 접근할 수 없습니다. GAS 편집기에서 reinstallAllTriggers를 실행해주세요.' };
+  }
   const data = sheet.getDataRange().getValues();
 
   for (let i = 1; i < data.length; i++) {
@@ -470,6 +484,9 @@ function handleUpdateConfig(payload) {
 // =============================================================
 function handleToggleConfigStatus({ userId, configId, isActive }) {
   const sheet = getSheet('ConfigsV2');
+  if (!sheet) {
+    return { success: false, message: '백엔드 시트(ConfigsV2)에 접근할 수 없습니다. GAS 편집기에서 reinstallAllTriggers를 실행해주세요.' };
+  }
   const data = sheet.getDataRange().getValues();
   for (let i = 1; i < data.length; i++) {
     if (String(data[i][0]).trim() !== String(configId).trim() || String(data[i][1]).trim() !== String(userId).trim()) {
@@ -497,6 +514,9 @@ function handleToggleConfigStatus({ userId, configId, isActive }) {
 // =============================================================
 function handleDeleteConfig({ userId, configId }) {
   const sheet = getSheet('ConfigsV2');
+  if (!sheet) {
+    return { success: false, message: '백엔드 시트(ConfigsV2)에 접근할 수 없습니다. GAS 편집기에서 reinstallAllTriggers를 실행해주세요.' };
+  }
   const data = sheet.getDataRange().getValues();
   for (let i = 1; i < data.length; i++) {
     if (String(data[i][0]).trim() !== String(configId).trim() || String(data[i][1]).trim() !== String(userId).trim()) {
