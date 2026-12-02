@@ -830,8 +830,11 @@ export default function Dashboard() {
                   관리자용 백엔드 v{(GAS_REQUIRED_VERSION / 10).toFixed(1)} 업그레이드 절차 (1회)
                 </strong>
                 <div>① GAS 편집기에 최신 <code>gas_backend/Code.gs</code> 붙여넣기 → <code>Ctrl+S</code> 저장</div>
-                <div>② <strong>배포 → 배포 관리 → ✏️ → 새 버전 → 배포</strong> 후 웹 앱 URL 복사</div>
-                <div>③ 위 입력칸에 URL 저장 후 상단 <strong>「전체 트리거 동기화」</strong> 클릭 (또는 GAS에서 <code>reinstallAllTriggers</code> 실행)</div>
+                <div>② <strong>배포 → 배포 관리 → ✏️ → 새 버전</strong> 선택</div>
+                <div>③ <strong>다음 사용자 인증 정보로 실행: <u>나</u></strong> / <strong>액세스 권한: <u>모든 사용자</u></strong> 선택 후 <strong>배포</strong><br />
+                  <span style={{ color: '#B91C1C', fontWeight: 600 }}>※ &quot;웹 앱을 액세스하는 사용자&quot;나 &quot;Google 계정이 있는 모든 사용자&quot;를 선택하면 연결이 차단됩니다!</span>
+                </div>
+                <div>④ 복사한 웹 앱 URL(<code>/exec</code>)을 위에 저장 후 <strong>「전체 트리거 동기화」</strong> 클릭</div>
               </div>
             )}
           </div>

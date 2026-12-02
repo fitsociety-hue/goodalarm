@@ -120,7 +120,7 @@ export const apiCall = async (payload) => {
     if (error.message === 'Failed to fetch') {
       return {
         success: false,
-        message: '서버 연결 실패. GAS URL을 확인하거나 배포 설정(모든 사용자 접근)을 확인해주세요.',
+        message: '서버 연결 실패(CORS 차단). GAS 배포 시 [실행 주체: 나] 및 [액세스 권한: 모든 사용자]("Google 계정이 있는 모든 사용자" 아님)로 설정했는지 확인해주세요.',
       };
     }
     return { success: false, message: '서버 통신 오류가 발생했습니다.' };
