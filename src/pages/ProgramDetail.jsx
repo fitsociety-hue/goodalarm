@@ -3,6 +3,7 @@ import { useNavigate, useParams, useLocation } from 'react-router-dom';
 import {
   getConfigApi, getApplicantsApi, getLogsApi, syncProgramApi, resendApplicantApi,
   toggleConfigStatusApi, testWebhookApi, deleteConfigApi,
+  mergeLocalProgramMeta, deleteLocalProgramMeta,
 } from '../services/api';
 import {
   getCategoryMeta, getProgramStatus, getCapacityPercentage, formatPeriodLabel,
@@ -61,7 +62,8 @@ export default function ProgramDetail() {
     try {
       const res = await getConfigApi(userId);
       if (res?.success) {
-        const found = (res.configs || []).find((c) => c.configId === configId);
+        const merged = mergeLocalProgramMeta(res.configs || []);
+        const found = merged.find((c) => c.configId === configId);
         if (found) setConfig(found);
         else setConfig(null);
       }
@@ -230,6 +232,7 @@ export default function ProgramDetail() {
     try {
       const res = await deleteConfigApi(user.userId, config.configId);
       if (res?.success) {
+        deleteLocalProgramMeta(config.configId, config.sheetUrl);
         navigate('/dashboard', {
           state: { toast: { type: 'success', text: res.message || '프로그램이 삭제되었습니다.' } },
         });

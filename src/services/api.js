@@ -1,7 +1,9 @@
 // GAS URL은 localStorage에서 동적으로 읽음 → 배포 URL이 바뀌어도 앱에서 직접 업데이트 가능
 const DEFAULT_URL = 'https://script.google.com/macros/s/AKfycbw4yMjgzqtWTzEoYKeIaVZyLLfqDSFh4VjwhTQ3MTDJ6k9nTBrI_DJInDszVRR9OF0buQ/exec';
 
-export const GAS_REQUIRED_VERSION = 60; // v6.0 이상 필요
+export const GAS_REQUIRED_VERSION = 61; // v6.1 권장
+
+const META_STORAGE_KEY = 'goodalarm_program_meta_v1';
 
 export const getBaseUrl = () => {
   return localStorage.getItem('goodalarm_gas_url') || DEFAULT_URL;
@@ -11,6 +13,71 @@ export const setBaseUrl = (url) => {
   if (url && url.trim()) {
     localStorage.setItem('goodalarm_gas_url', url.trim());
   }
+};
+
+export const getCachedServiceEmail = () => {
+  return localStorage.getItem('goodalarm_service_email') || '';
+};
+
+export const setCachedServiceEmail = (email) => {
+  if (email && email.trim()) {
+    localStorage.setItem('goodalarm_service_email', email.trim());
+  }
+};
+
+// v5.x 백엔드 연결 중에도 확장 메타데이터를 보존하기 위한 보조 저장소 (v6.x 서버 값이 항상 우선)
+const readMetaMap = () => {
+  try {
+    return JSON.parse(localStorage.getItem(META_STORAGE_KEY) || '{}');
+  } catch {
+    return {};
+  }
+};
+
+export const saveLocalProgramMeta = (key, meta) => {
+  if (!key) return;
+  try {
+    const map = readMetaMap();
+    map[key] = {
+      category: meta.category || '프로그램',
+      manager: meta.manager || '',
+      capacity: Number(meta.capacity) || 0,
+      description: meta.description || '',
+      formUrl: meta.formUrl || '',
+      customMessage: meta.customMessage || '',
+    };
+    localStorage.setItem(META_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    /* ignore storage quota errors */
+  }
+};
+
+export const deleteLocalProgramMeta = (configId, sheetUrl) => {
+  try {
+    const map = readMetaMap();
+    if (configId) delete map[configId];
+    if (sheetUrl) delete map[sheetUrl];
+    localStorage.setItem(META_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    /* ignore */
+  }
+};
+
+export const mergeLocalProgramMeta = (configs = []) => {
+  const map = readMetaMap();
+  return configs.map((conf) => {
+    const fallback = map[conf.configId] || map[conf.sheetUrl];
+    if (!fallback) return conf;
+    return {
+      ...conf,
+      category: conf.category || fallback.category || '프로그램',
+      manager: conf.manager || fallback.manager || '',
+      capacity: conf.capacity !== undefined && conf.capacity !== null && conf.capacity !== '' ? conf.capacity : (fallback.capacity || 0),
+      description: conf.description || fallback.description || '',
+      formUrl: conf.formUrl || fallback.formUrl || '',
+      customMessage: conf.customMessage || fallback.customMessage || '',
+    };
+  });
 };
 
 export const apiCall = async (payload) => {
@@ -56,10 +123,12 @@ export const deleteConfigApi       = (userId, configId)             => apiCall({
 export const toggleConfigStatusApi = (userId, configId, isActive)   => apiCall({ action: 'toggleConfigStatus', userId, configId, isActive });
 
 // 개별 프로그램 신청자 & 동기화 & 연동 검증
-export const verifySheetApi     = (sheetUrl)                         => apiCall({ action: 'verifySheet', sheetUrl });
-export const getApplicantsApi   = (userId, configId)                 => apiCall({ action: 'getApplicants', userId, configId });
-export const syncProgramApi     = (userId, configId, sendUnsent = true) => apiCall({ action: 'syncProgram', userId, configId, sendUnsent });
-export const resendApplicantApi = (userId, configId, rowNumber)      => apiCall({ action: 'resendApplicant', userId, configId, rowNumber });
+export const verifySheetApi       = (sheetUrl)                            => apiCall({ action: 'verifySheet', sheetUrl });
+export const testWebhookDirectApi = (payload)                             => apiCall({ action: 'testWebhookDirect', ...payload });
+export const syncAllTriggersApi   = ()                                    => apiCall({ action: 'syncAllTriggers' });
+export const getApplicantsApi     = (userId, configId)                    => apiCall({ action: 'getApplicants', userId, configId });
+export const syncProgramApi       = (userId, configId, sendUnsent = true) => apiCall({ action: 'syncProgram', userId, configId, sendUnsent });
+export const resendApplicantApi   = (userId, configId, rowNumber)         => apiCall({ action: 'resendApplicant', userId, configId, rowNumber });
 
 // 로그 & 웹훅 테스트 & 버전 체크
 export const getLogsApi         = (userId, configId = '') => apiCall({ action: 'getLogs', userId, configId });

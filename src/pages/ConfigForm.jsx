@@ -1,17 +1,22 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { addConfigApi, updateConfigApi, verifySheetApi } from '../services/api';
-import { PROGRAM_CATEGORIES, buildPreviewMessage, formatDateLabel } from '../utils/programHelpers';
+import {
+  addConfigApi, updateConfigApi, verifySheetApi, testWebhookDirectApi,
+  getCachedServiceEmail, setCachedServiceEmail, saveLocalProgramMeta,
+} from '../services/api';
+import {
+  PROGRAM_CATEGORIES, buildPreviewMessage, formatDateLabel, setSheetUrlGid,
+} from '../utils/programHelpers';
 import {
   ArrowLeft, Save, RefreshCw, CheckCircle2, AlertCircle, FileSpreadsheet,
-  BellRing, FolderPlus, MessageSquare, Link2,
+  BellRing, FolderPlus, MessageSquare, Link2, Wifi, Copy, Layers, Sparkles,
 } from 'lucide-react';
 
 function getSheetUrlError(rawUrl) {
   const url = String(rawUrl || '').trim();
   if (!url) return '구글 폼 응답 스프레드시트 URL을 입력해주세요.';
   if (url.includes('script.google.com')) {
-    return '구글 앱스 스크립트(GAS) 배포 URL이 입력되었습니다. 여기에는 설문 응답이 저장되는 구글 스프레드시트 주소(https://docs.google.com/spreadsheets/d/...)를 입력해주세요. (GAS 배포 URL은 대시보드 상단 [GAS 설정]에 입력합니다.)';
+    return '구글 앱스 스크립트(GAS) 배포 URL이 입력되었습니다. 여기에는 설문 응답이 저장되는 구글 스프레드시트 주소(https://docs.google.com/spreadsheets/d/...)를 입력해주세요. (GAS 배포 URL은 메인 화면 우측 상단 [시스템 연결]에 1회만 등록합니다.)';
   }
   if (url.includes('docs.google.com/forms') || url.includes('forms.gle')) {
     return '구글 설문지 주소가 입력되었습니다. 구글 설문지 [응답] 탭 → [Sheets에서 보기]로 열린 스프레드시트 주소(https://docs.google.com/spreadsheets/d/...)를 입력해주세요.';
@@ -28,7 +33,9 @@ export default function ConfigForm() {
   const [user, setUser] = useState(null);
   const [saving, setSaving] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  const [testingWebhook, setTestingWebhook] = useState(false);
   const [sheetInfo, setSheetInfo] = useState(null);
+  const [serviceEmail, setServiceEmail] = useState(() => getCachedServiceEmail());
   const [message, setMessage] = useState({ type: '', text: '' });
   const [fieldErrors, setFieldErrors] = useState({});
   const [submitError, setSubmitError] = useState('');
@@ -54,6 +61,7 @@ export default function ConfigForm() {
         weekdaysOnly: Boolean(existingConfig.weekdaysOnly),
         isActive: existingConfig.isActive !== false,
         customMessage: existingConfig.customMessage || '',
+        initialMode: 'new_only',
       };
     }
     return {
@@ -71,6 +79,7 @@ export default function ConfigForm() {
       weekdaysOnly: false,
       isActive: true,
       customMessage: '',
+      initialMode: 'new_only',
     };
   });
 
@@ -110,8 +119,8 @@ export default function ConfigForm() {
     if (submitError) setSubmitError('');
   };
 
-  const handleVerifySheet = async () => {
-    const sheetErr = getSheetUrlError(currentConfig.sheetUrl);
+  const runVerifySheet = async (targetUrl) => {
+    const sheetErr = getSheetUrlError(targetUrl);
     if (sheetErr) {
       setFieldErrors((prev) => ({ ...prev, sheetUrl: sheetErr }));
       setSubmitError(sheetErr);
@@ -119,13 +128,20 @@ export default function ConfigForm() {
       return;
     }
     setVerifying(true);
-    setSheetInfo(null);
     setFieldErrors((prev) => ({ ...prev, sheetUrl: '' }));
     try {
-      const res = await verifySheetApi(currentConfig.sheetUrl.trim());
+      const res = await verifySheetApi(targetUrl.trim());
+      if (res?.serviceEmail) {
+        setServiceEmail(res.serviceEmail);
+        setCachedServiceEmail(res.serviceEmail);
+      }
       if (res?.success) {
         setSheetInfo(res);
         showMessage('success', res.message);
+      } else if (res?.message?.includes('알 수 없는 액션')) {
+        const notice = '현재 연결된 GAS 백엔드가 구버전이어서 사전 미리보기는 생략됩니다. 아래 저장 버튼을 누르면 자동으로 시트가 연동됩니다.';
+        setSheetInfo({ success: false, legacyNotice: true, message: notice });
+        showMessage('success', notice);
       } else {
         const errMsg = res?.message || '스프레드시트에 접근할 수 없습니다.';
         setSheetInfo({ success: false, message: errMsg });
@@ -135,6 +151,50 @@ export default function ConfigForm() {
       showMessage('error', '스프레드시트 연결 확인 중 오류가 발생했습니다.');
     } finally {
       setVerifying(false);
+    }
+  };
+
+  const handleSelectSheetTab = async (gid) => {
+    const updatedUrl = setSheetUrlGid(currentConfig.sheetUrl, gid);
+    setCurrentConfig((prev) => ({ ...prev, sheetUrl: updatedUrl }));
+    await runVerifySheet(updatedUrl);
+  };
+
+  const handleTestWebhookDirect = async () => {
+    const webhook = currentConfig.chatWebhook.trim();
+    if (!webhook || !webhook.startsWith('https://')) {
+      const errMsg = '올바른 구글 챗 웹훅 URL(https://chat.googleapis.com/...)을 먼저 입력해주세요.';
+      setFieldErrors((prev) => ({ ...prev, chatWebhook: errMsg }));
+      showMessage('error', errMsg);
+      return;
+    }
+    setTestingWebhook(true);
+    try {
+      const res = await testWebhookDirectApi({
+        chatWebhook: webhook,
+        name: currentConfig.name.trim() || '새 프로그램',
+        category: currentConfig.category,
+        manager: currentConfig.manager.trim(),
+      });
+      if (res?.message?.includes('알 수 없는 액션')) {
+        showMessage('error', '저장 전 사전 웹훅 테스트는 GAS v6.1 배포 후 사용할 수 있습니다. 저장 후 대시보드에서 테스트해주세요.');
+      } else {
+        showMessage(res?.success ? 'success' : 'error', res?.message || '웹훅 테스트 실패');
+      }
+    } catch {
+      showMessage('error', '웹훅 테스트 중 통신 오류가 발생했습니다.');
+    } finally {
+      setTestingWebhook(false);
+    }
+  };
+
+  const handleCopyServiceEmail = async () => {
+    if (!serviceEmail) return;
+    try {
+      await navigator.clipboard.writeText(serviceEmail);
+      showMessage('success', '백엔드 공유용 구글 계정이 복사되었습니다.');
+    } catch {
+      showMessage('error', '복사에 실패했습니다.');
     }
   };
 
@@ -205,15 +265,19 @@ export default function ConfigForm() {
         : await addConfigApi(user.userId, payload);
 
       if (res && res.success) {
+        const metaKey = res.configId || currentConfig.configId || payload.sheetUrl;
+        saveLocalProgramMeta(metaKey, payload);
+        if (payload.sheetUrl) saveLocalProgramMeta(payload.sheetUrl, payload);
+
         navigate(returnTo, {
           state: { toast: { type: 'success', text: res.message || '저장되었습니다.' } },
         });
       } else if (res && Object.keys(res).length === 0) {
-        const msg = '🚫 구글 앱스 스크립트 구버전이 실행 중입니다. v6.0 배포를 진행해주세요.';
+        const msg = '🚫 GAS 서버 응답이 비어 있습니다. 대시보드 우측 상단 [시스템 연결]에서 GAS URL을 확인해주세요.';
         setSubmitError(msg);
         showMessage('error', msg);
       } else {
-        const msg = res?.message || '저장에 실패했습니다. 입력값 및 GAS 배포 상태를 확인해주세요.';
+        const msg = res?.message || '저장에 실패했습니다. 입력값 및 시트 공유 권한을 확인해주세요.';
         setSubmitError(msg);
         showMessage('error', msg);
       }
@@ -251,13 +315,38 @@ export default function ConfigForm() {
         </button>
 
         <section className="glass-panel">
-          <div style={{ borderBottom: '1px solid var(--border-subtle)', paddingBottom: '1rem', marginBottom: '1.5rem' }}>
+          <div style={{ borderBottom: '1px solid var(--border-subtle)', paddingBottom: '1rem', marginBottom: '1.25rem' }}>
             <h1 style={{ fontSize: '1.45rem', color: 'var(--primary)', marginBottom: '0.25rem' }}>
               {currentConfig.configId ? '프로그램 · 교육 설정 수정' : '새 프로그램 · 교육 만들기'}
             </h1>
             <p style={{ fontSize: '0.88rem', margin: 0 }}>
-              교육·프로그램·행사 정보를 등록하고 구글 설문 응답 시트와 구글 챗 알람을 연동하세요.
+              개별 구글 폼 응답 스프레드시트와 구글 챗 웹훅을 연결하면 프로그램별로 독립된 실시간 알람이 작동합니다.
             </p>
+          </div>
+
+          {/* ── 독립 연동 안내 배너 ── */}
+          <div style={{
+            background: '#EEF2FF', border: '1px solid #C7D2FE', borderRadius: '10px',
+            padding: '0.85rem 1rem', marginBottom: '1.35rem', fontSize: '0.83rem', color: '#3730A3', lineHeight: 1.6
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 700, marginBottom: '0.25rem' }}>
+              <Sparkles size={15} /> 프로그램별 독립 알람 자동 연동
+            </div>
+            <div>
+              별도의 GAS 배포 없이, 아래에 <strong>이 프로그램의 구글 폼 응답 스프레드시트 URL</strong>과 <strong>구글 챗 웹훅 URL</strong>만 입력하면
+              다른 교육·행사와 완전히 분리되어 독립적으로 알람을 발송합니다.
+            </div>
+            {serviceEmail && (
+              <div style={{ marginTop: '0.5rem', display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                <span>타 계정 시트 공유 대상:</span>
+                <code style={{ background: 'white', padding: '0.15rem 0.45rem', borderRadius: '5px', border: '1px solid #C7D2FE', color: 'var(--primary)' }}>
+                  {serviceEmail}
+                </code>
+                <button type="button" onClick={handleCopyServiceEmail} className="btn btn-secondary btn-sm" style={{ padding: '0.2rem 0.55rem', fontSize: '0.74rem' }}>
+                  <Copy size={11} /> 복사
+                </button>
+              </div>
+            )}
           </div>
 
           <form onSubmit={saveConfig} noValidate style={{ display: 'flex', flexDirection: 'column', gap: '1.35rem' }}>
@@ -299,7 +388,7 @@ export default function ConfigForm() {
                   id="name"
                   name="name"
                   className={`input-field ${fieldErrors.name ? 'input-error' : ''}`}
-                  placeholder="예: 2026 상반기 디지털 리터러시 교육"
+                  placeholder="예: 2027년 사업설명회"
                   value={currentConfig.name}
                   onChange={handleConfigChange}
                 />
@@ -316,7 +405,7 @@ export default function ConfigForm() {
                     id="manager"
                     name="manager"
                     className="input-field"
-                    placeholder="예: 기획팀 홍길동"
+                    placeholder="예: 전략기획팀 홍길동"
                     value={currentConfig.manager}
                     onChange={handleConfigChange}
                   />
@@ -329,7 +418,7 @@ export default function ConfigForm() {
                     name="capacity"
                     inputMode="numeric"
                     className="input-field"
-                    placeholder="예: 30"
+                    placeholder="예: 70"
                     value={currentConfig.capacity}
                     onChange={handleConfigChange}
                   />
@@ -352,7 +441,7 @@ export default function ConfigForm() {
             {/* ── 섹션 2: 구글 설문 · 스프레드시트 연동 ── */}
             <div className="form-section">
               <div className="form-section-title">
-                <FileSpreadsheet size={18} /> 2. 구글 설문 · 스프레드시트 연동
+                <FileSpreadsheet size={18} /> 2. 구글 설문 · 응답 스프레드시트 연동 (독립 수집원)
               </div>
 
               <div className="input-group">
@@ -392,7 +481,7 @@ export default function ConfigForm() {
                   />
                   <button
                     type="button"
-                    onClick={handleVerifySheet}
+                    onClick={() => runVerifySheet(currentConfig.sheetUrl)}
                     disabled={verifying}
                     className="btn btn-secondary"
                   >
@@ -403,27 +492,54 @@ export default function ConfigForm() {
                   <div className="field-error-text"><AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} /> {fieldErrors.sheetUrl}</div>
                 ) : (
                   <small style={{ color: 'var(--text-muted)' }}>
-                    설문지 [응답] 탭 → [Sheets에서 보기]로 열린 <code>https://docs.google.com/spreadsheets/d/...</code> 주소를 입력하세요. (특정 탭 지정 시 <code>#gid=...</code> 포함)
+                    구글 설문지 <strong>[응답] 탭 → [Sheets에서 보기]</strong>로 열린 <code>https://docs.google.com/spreadsheets/d/...</code> 주소를 붙여넣고 <strong>[연결 확인]</strong>을 눌러주세요.
                   </small>
                 )}
 
                 {sheetInfo && (
                   <div style={{
-                    marginTop: '0.7rem',
-                    padding: '0.8rem 0.95rem',
-                    borderRadius: '8px',
+                    marginTop: '0.75rem',
+                    padding: '0.85rem 1rem',
+                    borderRadius: '10px',
                     fontSize: '0.84rem',
-                    background: sheetInfo.success ? '#ECFDF5' : '#FEF2F2',
-                    border: `1px solid ${sheetInfo.success ? '#A7F3D0' : '#FECACA'}`,
-                    color: sheetInfo.success ? '#065F46' : '#B91C1C',
+                    background: sheetInfo.success ? '#ECFDF5' : sheetInfo.legacyNotice ? '#FFFBEB' : '#FEF2F2',
+                    border: `1px solid ${sheetInfo.success ? '#A7F3D0' : sheetInfo.legacyNotice ? '#FDE68A' : '#FECACA'}`,
+                    color: sheetInfo.success ? '#065F46' : sheetInfo.legacyNotice ? '#92400E' : '#B91C1C',
                   }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 700, marginBottom: sheetInfo.success ? '0.35rem' : 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 700, marginBottom: sheetInfo.success ? '0.4rem' : 0 }}>
                       {sheetInfo.success ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
                       {sheetInfo.message}
                     </div>
+
                     {sheetInfo.success && sheetInfo.headers?.length > 0 && (
-                      <div style={{ fontSize: '0.79rem', color: '#047857' }}>
+                      <div style={{ fontSize: '0.79rem', color: '#047857', marginBottom: sheetInfo.sheets?.length > 1 ? '0.65rem' : 0 }}>
                         감지된 설문 항목: {sheetInfo.headers.filter(Boolean).join(', ')}
+                      </div>
+                    )}
+
+                    {/* 시트 내 탭이 2개 이상이면 원하는 탭을 클릭하여 독립 지정 */}
+                    {sheetInfo.success && sheetInfo.sheets?.length > 1 && (
+                      <div style={{ paddingTop: '0.55rem', borderTop: '1px solid #A7F3D0' }}>
+                        <div style={{ fontSize: '0.79rem', fontWeight: 700, marginBottom: '0.4rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                          <Layers size={13} /> 이 스프레드시트의 시트 탭 선택 (선택한 탭만 독립 모니터링):
+                        </div>
+                        <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                          {sheetInfo.sheets.map((tab) => {
+                            const isSelected = tab.gid === sheetInfo.selectedGid;
+                            return (
+                              <button
+                                key={tab.gid}
+                                type="button"
+                                onClick={() => handleSelectSheetTab(tab.gid)}
+                                disabled={verifying}
+                                className={`filter-chip ${isSelected ? 'active' : ''}`}
+                                style={{ fontSize: '0.76rem', padding: '0.28rem 0.7rem' }}
+                              >
+                                {tab.name} ({tab.applicantCount}명)
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -434,24 +550,35 @@ export default function ConfigForm() {
             {/* ── 섹션 3: 구글 챗 알람 설정 ── */}
             <div className="form-section">
               <div className="form-section-title">
-                <BellRing size={18} /> 3. 구글 챗 알람 설정
+                <BellRing size={18} /> 3. 구글 챗 독립 알람 설정
               </div>
 
               <div className="input-group">
                 <label htmlFor="chatWebhook">구글 챗 웹훅(Webhook) URL <span style={{ color: '#DC2626' }}>*</span></label>
-                <input
-                  type="text"
-                  id="chatWebhook"
-                  name="chatWebhook"
-                  className={`input-field ${fieldErrors.chatWebhook ? 'input-error' : ''}`}
-                  placeholder="https://chat.googleapis.com/v1/spaces/..."
-                  value={currentConfig.chatWebhook}
-                  onChange={handleConfigChange}
-                />
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <input
+                    type="text"
+                    id="chatWebhook"
+                    name="chatWebhook"
+                    className={`input-field ${fieldErrors.chatWebhook ? 'input-error' : ''}`}
+                    style={{ flex: 1, minWidth: '240px' }}
+                    placeholder="https://chat.googleapis.com/v1/spaces/..."
+                    value={currentConfig.chatWebhook}
+                    onChange={handleConfigChange}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleTestWebhookDirect}
+                    disabled={testingWebhook}
+                    className="btn btn-secondary"
+                  >
+                    {testingWebhook ? <><RefreshCw size={14} className="spin-icon" /> 테스트 중...</> : <><Wifi size={14} /> 웹훅 테스트</>}
+                  </button>
+                </div>
                 {fieldErrors.chatWebhook ? (
                   <div className="field-error-text"><AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} /> {fieldErrors.chatWebhook}</div>
                 ) : (
-                  <small style={{ color: 'var(--text-muted)' }}>이 프로그램의 신규 신청자 알림을 수신할 구글 챗 스페이스 웹훅 주소입니다.</small>
+                  <small style={{ color: 'var(--text-muted)' }}>이 프로그램의 신규 신청자 알림을 수신할 전용 구글 챗 스페이스 웹훅 주소입니다.</small>
                 )}
               </div>
 
@@ -462,7 +589,7 @@ export default function ConfigForm() {
                   id="customMessage"
                   name="customMessage"
                   className="input-field"
-                  placeholder="예: 신청 접수 확인 후 1일 이내 안내 문자를 발송해주세요."
+                  placeholder="예: 신청 접수 확인 후 18시 전 접수 안내 문자 발송"
                   value={currentConfig.customMessage}
                   onChange={handleConfigChange}
                 />
@@ -495,6 +622,53 @@ export default function ConfigForm() {
                   )}
                 </div>
               </div>
+
+              {/* 신규 생성 시 기존 응답 처리 방식 */}
+              {!currentConfig.configId && (
+                <div className="input-group" style={{ marginBottom: '1rem' }}>
+                  <label>기존 시트 응답 처리 방식</label>
+                  <div className="form-grid-2">
+                    <label style={{
+                      display: 'flex', alignItems: 'flex-start', gap: '0.6rem', padding: '0.75rem 0.9rem',
+                      borderRadius: '10px', cursor: 'pointer',
+                      background: currentConfig.initialMode === 'new_only' ? '#EEF2FF' : 'rgba(255,255,255,0.7)',
+                      border: `1px solid ${currentConfig.initialMode === 'new_only' ? 'var(--primary)' : 'var(--border-subtle)'}`,
+                    }}>
+                      <input
+                        type="radio"
+                        name="initialMode"
+                        value="new_only"
+                        checked={currentConfig.initialMode === 'new_only'}
+                        onChange={handleConfigChange}
+                        style={{ marginTop: '3px' }}
+                      />
+                      <div>
+                        <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>지금 이후 신규 신청자만 알림 (권장)</div>
+                        <div style={{ fontSize: '0.77rem', color: 'var(--text-muted)' }}>현재 시트의 기존 행은 건너뛰고 새 접수부터 발송</div>
+                      </div>
+                    </label>
+                    <label style={{
+                      display: 'flex', alignItems: 'flex-start', gap: '0.6rem', padding: '0.75rem 0.9rem',
+                      borderRadius: '10px', cursor: 'pointer',
+                      background: currentConfig.initialMode === 'include_existing' ? '#EEF2FF' : 'rgba(255,255,255,0.7)',
+                      border: `1px solid ${currentConfig.initialMode === 'include_existing' ? 'var(--primary)' : 'var(--border-subtle)'}`,
+                    }}>
+                      <input
+                        type="radio"
+                        name="initialMode"
+                        value="include_existing"
+                        checked={currentConfig.initialMode === 'include_existing'}
+                        onChange={handleConfigChange}
+                        style={{ marginTop: '3px' }}
+                      />
+                      <div>
+                        <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>이미 등록된 신청자도 즉시 알림</div>
+                        <div style={{ fontSize: '0.77rem', color: 'var(--text-muted)' }}>생성 직후 시트에 있는 기존 신청자도 함께 발송</div>
+                      </div>
+                    </label>
+                  </div>
+                </div>
+              )}
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
                 <label style={{

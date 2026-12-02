@@ -1,23 +1,26 @@
 // =============================================================
-//  Good Alarm - Backend v6.0 (Google Apps Script)
+//  Good Alarm - Backend v6.1 (Google Apps Script)
 //
-//  ★★★ v6.0 주요 개선 사항 ★★★
+//  ★★★ v6.1 주요 개선 사항 ★★★
+//  [독립 프로그램 알람] 개별 구글 폼 응답 스프레드시트 URL 및 탭(GID)별
+//                      100% 독립 트리거·독립 발송·오류 격리 보장
+//  [연동 편의성 고도화] verifySheet 전체 탭(GID) 목록 & 서비스 계정 이메일 반환,
+//                      저장 전 testWebhookDirect, 초기 기존응답 포함 옵션(initialMode),
+//                      원격 트리거 일괄 동기화(syncAllTriggers) 지원
 //  [프로그램 개별 관리] 분류(교육/프로그램/행사/기타), 정원, 담당자,
 //                      설명, 설문 URL, 활성/일시정지, 커스텀 알림문 지원
-//  [신청자 관리 API]   getApplicants / syncProgram / resendApplicant / verifySheet
 //  [신뢰성 근본 강화]  LockService 동시성 제어(중복 발송 방지),
 //                      주말 누적 응답 누락 버그 수정, 웹훅 실패 시 행 유실 방지,
-//                      타 시트 폼 제출 시 오탐 로그 제거, 공용 트리거 안전 삭제
-//  [메시지 고도화]     날짜 KST 자동 포맷, 정원 현황 및 마감/초과 자동 안내
+//                      동일 시트 다중 탭 엄격 분리(무-GID 시 첫 탭 전용 매칭)
 //
-//  [GAS 배포 절차]
+//  [GAS 배포 절차 (최초 1회 또는 백엔드 업그레이드 시)]
 //  1. 이 코드 전체를 GAS 편집기에 붙여넣기 → Ctrl+S 저장
 //  2. 배포 → 배포 관리 → ✏️ → 새 버전 → 배포 → URL 복사
-//  3. 에디터에서 reinstallAllTriggers 함수 실행 (필수!)
-//  4. 대시보드에서 새 배포 URL 입력 → 저장
+//  3. 에디터에서 reinstallAllTriggers 함수 1회 실행 (또는 대시보드 GAS 설정에서 동기화)
+//  4. 대시보드 [GAS 설정]에서 배포 URL 저장
 // =============================================================
 
-const GAS_VERSION = 60; // v6.0
+const GAS_VERSION = 61; // v6.1
 const TZ = 'Asia/Seoul';
 
 const CONFIG_HEADERS = [
@@ -183,12 +186,19 @@ function doPost(e) {
       deleteConfig:       () => handleDeleteConfig(data),
       toggleConfigStatus: () => handleToggleConfigStatus(data),
       verifySheet:        () => handleVerifySheet(data),
+      testWebhookDirect:  () => handleTestWebhookDirect(data),
+      syncAllTriggers:    () => handleSyncAllTriggers(),
       getApplicants:      () => handleGetApplicants(data),
       syncProgram:        () => handleSyncProgram(data),
       resendApplicant:    () => handleResendApplicant(data),
       getLogs:            () => handleGetLogs(data),
       testWebhook:        () => handleTestWebhook(data),
-      checkVersion:       () => ({ success: true, version: GAS_VERSION, message: `Good Alarm Backend V${GAS_VERSION}` }),
+      checkVersion:       () => ({
+        success: true,
+        version: GAS_VERSION,
+        serviceEmail: getServiceEmail(),
+        message: `Good Alarm Backend V${GAS_VERSION}`
+      }),
     };
 
     const action = data.action;
@@ -350,7 +360,7 @@ function handleGetConfig({ userId }) {
 function handleAddConfig(payload) {
   const {
     userId, name, sheetUrl, chatWebhook, startDate, endDate, weekdaysOnly,
-    category, description, capacity, manager, formUrl, isActive, customMessage
+    category, description, capacity, manager, formUrl, isActive, customMessage, initialMode
   } = payload;
 
   const validationErr = validateConfigInput(payload);
@@ -361,27 +371,33 @@ function handleAddConfig(payload) {
     return { success: false, message: '백엔드 시트(ConfigsV2)에 접근할 수 없습니다. GAS 편집기에서 reinstallAllTriggers를 실행해주세요.' };
   }
   const cleanSheetUrl = String(sheetUrl).trim();
+  const cleanName = String(name).trim();
+  const cleanCategory = String(category || '프로그램').trim() || '프로그램';
+  const cleanCapacity = Math.max(0, parseInt(capacity, 10) || 0);
+  const activeVal = isActive === undefined ? true : Boolean(isActive);
+  const includeExisting = initialMode === 'include_existing';
+
+  let ds = null;
   let lastCheckedRow = 0;
   let formTriggerId = '';
 
   try {
-    const ds = getTargetSheet(cleanSheetUrl);
-    lastCheckedRow = ds.getLastRow();
+    ds = getTargetSheet(cleanSheetUrl);
+    lastCheckedRow = includeExisting ? 1 : ds.getLastRow();
     formTriggerId = installFormTrigger(cleanSheetUrl);
   } catch (e) {
-    return { success: false, message: `스프레드시트 접근 불가: ${e.message}` };
+    const email = getServiceEmail();
+    const shareHint = email ? ` (스프레드시트 [공유]에서 ${email} 계정에 편집자 권한을 추가해주세요)` : ' (스프레드시트 공유 권한을 확인해주세요)';
+    return { success: false, message: `스프레드시트 접근 불가: ${e.message}${shareHint}` };
   }
 
   const configId = Utilities.getUuid();
-  const cleanCategory = String(category || '프로그램').trim() || '프로그램';
-  const cleanCapacity = Math.max(0, parseInt(capacity, 10) || 0);
-  const activeVal = isActive === undefined ? true : Boolean(isActive);
   const nowIso = new Date().toISOString();
 
   sheet.appendRow([
     configId,
     String(userId).trim(),
-    String(name).trim(),
+    cleanName,
     cleanSheetUrl,
     String(chatWebhook).trim(),
     lastCheckedRow,
@@ -400,12 +416,39 @@ function handleAddConfig(payload) {
   ]);
 
   PropertiesService.getScriptProperties().setProperty('pollingChecked', '0');
-  appendLog(userId, `[${String(name).trim()}] 새 ${cleanCategory} 생성 완료 (기존 응답 ${Math.max(0, lastCheckedRow - 1)}건 기준)`, configId);
+
+  let sentExisting = 0;
+  if (includeExisting && activeVal && ds && ds.getLastRow() > 1) {
+    const lock = LockService.getScriptLock();
+    if (lock.tryLock(15000)) {
+      try {
+        const newRowNum = sheet.getLastRow();
+        const cfgObj = parseConfigRow(sheet.getRange(newRowNum, 1, 1, CONFIG_HEADERS.length).getValues()[0]);
+        const result = processPendingRows(sheet, newRowNum, cfgObj, ds, '⚡초기 일괄발송');
+        sentExisting = result.sentCount;
+      } finally {
+        lock.releaseLock();
+      }
+    }
+  }
+
+  appendLog(
+    userId,
+    `[${cleanName}] 새 ${cleanCategory} 생성 완료 (탭: ${ds ? ds.getName() : '-'}, 기준행: ${lastCheckedRow}${sentExisting > 0 ? `, 기존 신청자 ${sentExisting}건 즉시 발송` : ''})`,
+    configId
+  );
+
+  const extraMsg = sentExisting > 0
+    ? ` 기존 신청자 ${sentExisting}건의 알림도 즉시 발송되었습니다.`
+    : activeVal
+      ? ' ⚡ 독립 즉시 알람이 활성화되었습니다.'
+      : ' (일시정지 상태로 저장됨)';
 
   return {
     success: true,
     configId,
-    message: `'${String(name).trim()}'이(가) 생성되었습니다. ⚡ 즉시 알람이 활성화됩니다.`
+    sentExisting,
+    message: `'${cleanName}'이(가) 생성되었습니다.${extraMsg}`
   };
 }
 
@@ -533,13 +576,14 @@ function handleDeleteConfig({ userId, configId }) {
 }
 
 // =============================================================
-//  스프레드시트 연결 미리보기/검증 (생성/수정 폼용)
+//  스프레드시트 연결 미리보기/검증 + 전체 탭(GID) 목록 반환
 // =============================================================
 function handleVerifySheet({ sheetUrl }) {
   const cleanUrl = String(sheetUrl || '').trim();
   if (!cleanUrl || !cleanUrl.includes('docs.google.com/spreadsheets')) {
-    return { success: false, message: '올바른 구글 스프레드시트 URL을 입력해주세요.' };
+    return { success: false, message: '올바른 구글 스프레드시트 URL(https://docs.google.com/spreadsheets/d/...)을 입력해주세요.' };
   }
+  const serviceEmail = getServiceEmail();
   try {
     const ss = SpreadsheetApp.openByUrl(cleanUrl);
     const ds = getTargetSheetFromSs(ss, cleanUrl);
@@ -550,20 +594,88 @@ function handleVerifySheet({ sheetUrl }) {
       : [];
     const applicantCount = totalRows > 1 ? countNonEmptyDataRows(ds.getDataRange().getValues()) : 0;
 
+    // 스프레드시트 내 모든 탭 목록 반환 (사용자가 원하는 탭을 클릭하여 독립 지정 가능)
+    const sheets = ss.getSheets().map(sh => {
+      const shRows = sh.getLastRow();
+      return {
+        gid: sh.getSheetId(),
+        name: sh.getName(),
+        rowCount: shRows,
+        applicantCount: Math.max(0, shRows - 1)
+      };
+    });
+
     return {
       success: true,
+      spreadsheetId: ss.getId(),
       spreadsheetName: ss.getName(),
       sheetName: ds.getName(),
+      selectedGid: ds.getSheetId(),
       headers,
       totalRows,
       applicantCount,
+      sheets,
+      serviceEmail,
       message: `연결 성공! [${ss.getName()} / ${ds.getName()}] (현재 신청자 ${applicantCount}명)`
     };
   } catch (ex) {
+    const shareHint = serviceEmail
+      ? ` 해당 스프레드시트 [공유]에서 '${serviceEmail}' 계정에 편집자 권한을 추가한 뒤 다시 시도해주세요.`
+      : ' 스프레드시트 공유 권한을 확인해주세요.';
     return {
       success: false,
-      message: `스프레드시트 접근 실패: ${ex.message} (시트 공유 권한을 확인해주세요)`
+      serviceEmail,
+      message: `스프레드시트 접근 실패: ${ex.message}.${shareHint}`
     };
+  }
+}
+
+// =============================================================
+//  저장 전 구글 챗 웹훅 즉시 테스트
+// =============================================================
+function handleTestWebhookDirect({ chatWebhook, name, category, manager }) {
+  const url = String(chatWebhook || '').trim();
+  if (!url || !url.startsWith('https://')) {
+    return { success: false, message: '올바른 구글 챗 웹훅 URL(https://...)을 입력해주세요.' };
+  }
+  const now = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss');
+  const testText = [
+    '✅ *[Good Alarm 사전 연결 테스트]*',
+    `• 분류: ${String(category || '프로그램').trim()}`,
+    `• 프로그램명: *${String(name || '새 프로그램').trim()}*`,
+    manager ? `• 담당자: ${String(manager).trim()}` : '',
+    `• 확인 시각: ${now}`,
+    '',
+    '이 메시지가 보이면 구글 챗 웹훅이 정상 연결된 것입니다!'
+  ].filter(Boolean).join('\n');
+
+  const ok = sendWebhook(url, testText);
+  return {
+    success: ok,
+    message: ok
+      ? '구글 챗으로 사전 테스트 메시지를 발송했습니다! 채팅방을 확인해주세요.'
+      : '웹훅 전송에 실패했습니다. 구글 챗 스페이스 웹훅 URL이 올바른지 확인해주세요.'
+  };
+}
+
+// =============================================================
+//  원격 전체 트리거 동기화 (대시보드 GAS 설정 모달에서 실행)
+// =============================================================
+function handleSyncAllTriggers() {
+  try {
+    reinstallAllTriggers();
+    const triggers = ScriptApp.getProjectTriggers();
+    const formCount = triggers.filter(t => t.getHandlerFunction() === 'onFormSubmitHandler').length;
+    const pollCount = triggers.filter(t => t.getHandlerFunction() === 'checkAndSendAlarms').length;
+    return {
+      success: true,
+      formTriggerCount: formCount,
+      pollingTriggerCount: pollCount,
+      serviceEmail: getServiceEmail(),
+      message: `트리거 동기화 완료! (실시간 폼 트리거 ${formCount}개, 1분 폴링 ${pollCount}개 활성)`
+    };
+  } catch (ex) {
+    return { success: false, message: `트리거 동기화 실패: ${ex.message}` };
   }
 }
 
@@ -893,6 +1005,7 @@ function onFormSubmitHandler(e) {
 
     const cfgData = cfgSheet.getDataRange().getValues();
     const { todayStr, day, hour } = getNowKstParts();
+    const firstSheetId = ss.getSheets()[0].getSheetId();
 
     for (let i = 1; i < cfgData.length; i++) {
       const cfg = parseConfigRow(cfgData[i]);
@@ -902,9 +1015,10 @@ function onFormSubmitHandler(e) {
       const cfgSsId = extractSpreadsheetId(cfg.sheetUrl);
       if (cfgSsId !== ssId) continue;
 
-      // 동일 스프레드시트 내 탭(GID) 확인
+      // 동일 스프레드시트 내 탭(GID) 엄격 매칭 (URL에 GID가 없으면 첫 번째 탭과만 매칭)
       const cfgGid = extractGid(cfg.sheetUrl);
-      if (cfgGid !== null && cfgGid !== srcSheetId) continue;
+      const expectedGid = cfgGid !== null ? cfgGid : firstSheetId;
+      if (expectedGid !== srcSheetId) continue;
 
       const gate = shouldSendNow(cfg, todayStr, day, hour);
       if (!gate.ok) {
@@ -912,8 +1026,14 @@ function onFormSubmitHandler(e) {
         continue;
       }
 
-      const result = processPendingRows(cfgSheet, i + 1, cfg, srcSheet, '⚡즉시 발송');
-      Logger.log(`[onFormSubmitHandler] [${cfg.name}] 완료: 성공 ${result.sentCount}건, 실패 ${result.failedCount}건`);
+      // 각 프로그램별 예외 완전 격리 (A 프로그램 오류가 B 프로그램 발송에 영향을 주지 않음)
+      try {
+        const result = processPendingRows(cfgSheet, i + 1, cfg, srcSheet, '⚡즉시 발송');
+        Logger.log(`[onFormSubmitHandler] [${cfg.name}] 완료: 성공 ${result.sentCount}건, 실패 ${result.failedCount}건`);
+      } catch (cfgEx) {
+        Logger.log(`[onFormSubmitHandler] [${cfg.name}] 개별 처리 오류: ${cfgEx.message}`);
+        appendLog(cfg.userId, `[${cfg.name}] ❌즉시 발송 오류: ${cfgEx.message}`, cfg.configId);
+      }
     }
   } catch (ex) {
     Logger.log('[onFormSubmitHandler] 예외: ' + (ex.stack || ex.message));
@@ -1046,6 +1166,14 @@ function diagnosisAll() {
 // =============================================================
 //  공통 유틸
 // =============================================================
+function getServiceEmail() {
+  try {
+    return Session.getEffectiveUser().getEmail() || '';
+  } catch (ex) {
+    return '';
+  }
+}
+
 function findConfigRow(userId, configId) {
   const sheet = getSheet('ConfigsV2');
   if (!sheet || sheet.getLastRow() < 2) return null;

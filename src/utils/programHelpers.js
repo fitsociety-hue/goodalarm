@@ -66,6 +66,13 @@ export const getCapacityPercentage = (applicantCount, capacity) => {
   return Math.min(100, Math.round(((Number(applicantCount) || 0) / cap) * 100));
 };
 
+export const setSheetUrlGid = (rawUrl, gid) => {
+  const url = String(rawUrl || '').trim();
+  if (!url || gid === undefined || gid === null) return url;
+  const cleanBase = url.replace(/([#?&])gid=[0-9]+/g, '$1').replace(/[?&]#/, '#').replace(/[?&#]+$/, '');
+  return `${cleanBase}#gid=${gid}`;
+};
+
 export const buildPreviewMessage = (conf, sampleHeaders = []) => {
   const catLabel = conf.category ? `[${conf.category}] ` : '';
   const name = conf.name?.trim() || '프로그램명을 입력하세요';
