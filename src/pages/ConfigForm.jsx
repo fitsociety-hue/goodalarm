@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import {
   addConfigApi, updateConfigApi, verifySheetApi, testWebhookDirectApi,
+  checkGasVersionApi, getBaseUrl, setBaseUrl,
   getCachedServiceEmail, setCachedServiceEmail, saveLocalProgramMeta,
 } from '../services/api';
 import {
@@ -9,7 +10,7 @@ import {
 } from '../utils/programHelpers';
 import {
   ArrowLeft, Save, RefreshCw, CheckCircle2, AlertCircle, FileSpreadsheet,
-  BellRing, FolderPlus, MessageSquare, Link2, Wifi, Copy, Layers, Sparkles,
+  BellRing, FolderPlus, MessageSquare, Link2, Wifi, Copy, Layers, Sparkles, Settings, Check,
 } from 'lucide-react';
 
 function getSheetUrlError(rawUrl) {
@@ -36,6 +37,9 @@ export default function ConfigForm() {
   const [testingWebhook, setTestingWebhook] = useState(false);
   const [sheetInfo, setSheetInfo] = useState(null);
   const [serviceEmail, setServiceEmail] = useState(() => getCachedServiceEmail());
+  const [showGasBar, setShowGasBar] = useState(false);
+  const [gasUrlInput, setGasUrlInput] = useState(() => getBaseUrl());
+  const [savingGasUrl, setSavingGasUrl] = useState(false);
   const [message, setMessage] = useState({ type: '', text: '' });
   const [fieldErrors, setFieldErrors] = useState({});
   const [submitError, setSubmitError] = useState('');
@@ -198,6 +202,36 @@ export default function ConfigForm() {
     }
   };
 
+  const handleSaveGasUrlAndRetry = async (retrySheet = true) => {
+    const cleanGas = gasUrlInput.trim();
+    if (!cleanGas.includes('script.google.com') || !cleanGas.endsWith('/exec')) {
+      showMessage('error', '올바른 GAS 웹 앱 URL(https://script.google.com/macros/s/.../exec)을 입력해주세요.');
+      return;
+    }
+    setSavingGasUrl(true);
+    try {
+      setBaseUrl(cleanGas);
+      const verRes = await checkGasVersionApi();
+      if (verRes?.serviceEmail) {
+        setServiceEmail(verRes.serviceEmail);
+        setCachedServiceEmail(verRes.serviceEmail);
+      }
+      if (verRes?.success && verRes?.version) {
+        showMessage('success', `✅ 새 GAS URL이 저장되었습니다! (Backend v${(verRes.version / 10).toFixed(1)})`);
+        setShowGasBar(false);
+      } else {
+        showMessage('error', 'GAS URL은 저장되었으나 버전을 확인할 수 없습니다. 배포 설정(새 버전 / 모든 사용자)을 확인해주세요.');
+      }
+      if (retrySheet && currentConfig.sheetUrl.trim()) {
+        await runVerifySheet(currentConfig.sheetUrl);
+      }
+    } catch {
+      showMessage('error', 'GAS 연결 확인 중 오류가 발생했습니다.');
+    } finally {
+      setSavingGasUrl(false);
+    }
+  };
+
   const validateAll = () => {
     const errors = {};
     if (!currentConfig.name.trim()) {
@@ -310,9 +344,41 @@ export default function ConfigForm() {
       )}
 
       <div className="container-narrow animate-fade-in">
-        <button onClick={() => navigate(returnTo)} className="btn btn-secondary btn-sm" style={{ marginBottom: '1.25rem' }}>
-          <ArrowLeft size={16} /> 돌아가기
-        </button>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '1.15rem' }}>
+          <button onClick={() => navigate(returnTo)} className="btn btn-secondary btn-sm">
+            <ArrowLeft size={16} /> 돌아가기
+          </button>
+          <button type="button" onClick={() => setShowGasBar((v) => !v)} className="btn btn-secondary btn-sm">
+            <Settings size={14} /> GAS 배포 URL 설정 {showGasBar ? '▲' : '▼'}
+          </button>
+        </div>
+
+        {/* ── 폼 이탈 없이 바로 GAS 배포 URL 변경 가능 ── */}
+        {showGasBar && (
+          <div className="glass-panel" style={{ marginBottom: '1.15rem', padding: '1rem 1.25rem', border: '1px solid #C7D2FE' }}>
+            <div style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--primary)', marginBottom: '0.45rem' }}>
+              ⚙️ GAS 백엔드 웹 앱 배포 URL 설정 (입력 중인 폼 내용은 유지됩니다)
+            </div>
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <input
+                type="text"
+                className="input-field"
+                value={gasUrlInput}
+                onChange={(e) => setGasUrlInput(e.target.value)}
+                placeholder="https://script.google.com/macros/s/.../exec"
+                style={{ flex: 1, minWidth: '240px', fontSize: '0.82rem', padding: '0.5rem 0.7rem' }}
+              />
+              <button
+                type="button"
+                onClick={() => handleSaveGasUrlAndRetry(true)}
+                disabled={savingGasUrl}
+                className="btn btn-sm"
+              >
+                {savingGasUrl ? <><RefreshCw size={13} className="spin-icon" /> 확인 중...</> : <><Check size={13} /> 저장 및 연결 확인</>}
+              </button>
+            </div>
+          </div>
+        )}
 
         <section className="glass-panel">
           <div style={{ borderBottom: '1px solid var(--border-subtle)', paddingBottom: '1rem', marginBottom: '1.25rem' }}>
@@ -506,10 +572,42 @@ export default function ConfigForm() {
                     border: `1px solid ${sheetInfo.success ? '#A7F3D0' : sheetInfo.legacyNotice ? '#FDE68A' : '#FECACA'}`,
                     color: sheetInfo.success ? '#065F46' : sheetInfo.legacyNotice ? '#92400E' : '#B91C1C',
                   }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 700, marginBottom: sheetInfo.success ? '0.4rem' : 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 700, marginBottom: sheetInfo.success || sheetInfo.legacyNotice ? '0.45rem' : 0 }}>
                       {sheetInfo.success ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
                       {sheetInfo.message}
                     </div>
+
+                    {/* 구버전 GAS 감지 시 입력 중인 폼에서 이탈하지 않고 바로 새 GAS URL 저장 가능 */}
+                    {sheetInfo.legacyNotice && (
+                      <div style={{
+                        marginTop: '0.6rem', paddingTop: '0.65rem', borderTop: '1px solid #FDE68A',
+                        display: 'flex', flexDirection: 'column', gap: '0.45rem'
+                      }}>
+                        <label htmlFor="inlineGasUrl" style={{ fontSize: '0.8rem', fontWeight: 700, color: '#92400E' }}>
+                          새 GAS v6.2 배포 URL 입력 (입력 중인 내용은 그대로 유지됩니다)
+                        </label>
+                        <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+                          <input
+                            id="inlineGasUrl"
+                            type="text"
+                            className="input-field"
+                            value={gasUrlInput}
+                            onChange={(e) => setGasUrlInput(e.target.value)}
+                            placeholder="https://script.google.com/macros/s/.../exec"
+                            style={{ flex: 1, minWidth: '220px', fontSize: '0.8rem', padding: '0.45rem 0.65rem' }}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleSaveGasUrlAndRetry(true)}
+                            disabled={savingGasUrl}
+                            className="btn btn-sm"
+                            style={{ background: '#D97706' }}
+                          >
+                            {savingGasUrl ? <><RefreshCw size={13} className="spin-icon" /> 저장 중...</> : '저장 후 다시 연결 확인'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {sheetInfo.success && sheetInfo.headers?.length > 0 && (
                       <div style={{ fontSize: '0.79rem', color: '#047857', marginBottom: sheetInfo.sheets?.length > 1 ? '0.65rem' : 0 }}>
