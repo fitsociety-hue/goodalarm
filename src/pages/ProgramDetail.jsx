@@ -99,8 +99,10 @@ export default function ProgramDetail() {
               }
             : prev
         );
+      } else if (res?.isLegacyGas) {
+        setApplicantsError('실시간 신청자 명단 조회는 최신 GAS(v6.2) 배포가 필요합니다. 대시보드 우측 상단 [시스템 연결]에서 최신 배포 URL을 등록해주세요.');
       } else {
-        setApplicantsError(res?.message || '신청자 목록을 불러올 수 없습니다. GAS v6.0 배포 및 시트 권한을 확인해주세요.');
+        setApplicantsError(res?.message || '신청자 목록을 불러올 수 없습니다. GAS 배포 상태 및 시트 권한을 확인해주세요.');
       }
     } catch {
       setApplicantsError('서버 통신 오류가 발생했습니다.');

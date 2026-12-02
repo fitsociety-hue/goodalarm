@@ -138,10 +138,10 @@ export default function ConfigForm() {
       if (res?.success) {
         setSheetInfo(res);
         showMessage('success', res.message);
-      } else if (res?.message?.includes('알 수 없는 액션')) {
-        const notice = '현재 연결된 GAS 백엔드가 구버전이어서 사전 미리보기는 생략됩니다. 아래 저장 버튼을 누르면 자동으로 시트가 연동됩니다.';
+      } else if (res?.isLegacyGas || !res || Object.keys(res).length === 0 || res?.message?.includes('알 수 없는 액션')) {
+        const notice = '스프레드시트 공유 권한 문제가 아닙니다! 현재 연결된 GAS 백엔드가 구버전이어서 [연결 확인] 미리보기를 지원하지 않습니다. 지금 바로 하단 [프로그램 생성 및 알람 활성화]로 저장하거나, 최신 Code.gs(v6.2)를 GAS에 배포 후 대시보드 우측 상단 [시스템 연결]에 새 배포 URL을 저장해주세요.';
         setSheetInfo({ success: false, legacyNotice: true, message: notice });
-        showMessage('success', notice);
+        showMessage('error', '현재 연결된 GAS 백엔드가 구버전입니다. 아래 안내를 확인해주세요.');
       } else {
         const errMsg = res?.message || '스프레드시트에 접근할 수 없습니다.';
         setSheetInfo({ success: false, message: errMsg });
@@ -176,8 +176,8 @@ export default function ConfigForm() {
         category: currentConfig.category,
         manager: currentConfig.manager.trim(),
       });
-      if (res?.message?.includes('알 수 없는 액션')) {
-        showMessage('error', '저장 전 사전 웹훅 테스트는 GAS v6.1 배포 후 사용할 수 있습니다. 저장 후 대시보드에서 테스트해주세요.');
+      if (res?.isLegacyGas || res?.message?.includes('알 수 없는 액션')) {
+        showMessage('error', '저장 전 사전 웹훅 테스트는 최신 GAS(v6.2) 배포 후 사용할 수 있습니다. 먼저 저장한 뒤 대시보드에서 테스트해주세요.');
       } else {
         showMessage(res?.success ? 'success' : 'error', res?.message || '웹훅 테스트 실패');
       }

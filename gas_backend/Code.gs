@@ -20,7 +20,7 @@
 //  4. 대시보드 [GAS 설정]에서 배포 URL 저장
 // =============================================================
 
-const GAS_VERSION = 61; // v6.1
+const GAS_VERSION = 62; // v6.2
 const TZ = 'Asia/Seoul';
 
 const CONFIG_HEADERS = [
@@ -126,7 +126,7 @@ function ensurePollingTrigger() {
 // =============================================================
 function installFormTrigger(sheetUrl) {
   try {
-    const targetSs = SpreadsheetApp.openByUrl(sheetUrl);
+    const targetSs = openSpreadsheetSafely(sheetUrl);
     const ssId = targetSs.getId();
     const existing = ScriptApp.getProjectTriggers().find(t =>
       t.getHandlerFunction() === 'onFormSubmitHandler' && t.getTriggerSourceId() === ssId
@@ -585,7 +585,7 @@ function handleVerifySheet({ sheetUrl }) {
   }
   const serviceEmail = getServiceEmail();
   try {
-    const ss = SpreadsheetApp.openByUrl(cleanUrl);
+    const ss = openSpreadsheetSafely(cleanUrl);
     const ds = getTargetSheetFromSs(ss, cleanUrl);
     const totalRows = ds.getLastRow();
     const lastCol = ds.getLastColumn();
@@ -1195,8 +1195,17 @@ function getNowKstParts() {
 }
 
 function extractSpreadsheetId(url) {
-  const match = String(url || '').match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  const match = String(url || '').match(/\/spreadsheets\/(?:u\/\d+\/)?d\/([a-zA-Z0-9-_]+)/);
   return match ? match[1] : '';
+}
+
+function openSpreadsheetSafely(url) {
+  const cleanUrl = String(url || '').trim();
+  const ssId = extractSpreadsheetId(cleanUrl);
+  if (ssId) {
+    return SpreadsheetApp.openById(ssId);
+  }
+  return SpreadsheetApp.openByUrl(cleanUrl);
 }
 
 function extractGid(url) {
@@ -1215,7 +1224,7 @@ function getTargetSheetFromSs(ss, url) {
 }
 
 function getTargetSheet(url) {
-  const ss = SpreadsheetApp.openByUrl(url);
+  const ss = openSpreadsheetSafely(url);
   return getTargetSheetFromSs(ss, url);
 }
 
@@ -1224,7 +1233,7 @@ function getTargetSheetCached(url, ssCache) {
   if (ssId && ssCache[ssId]) {
     return getTargetSheetFromSs(ssCache[ssId], url);
   }
-  const ss = SpreadsheetApp.openByUrl(url);
+  const ss = openSpreadsheetSafely(url);
   if (ssId) ssCache[ssId] = ss;
   return getTargetSheetFromSs(ss, url);
 }

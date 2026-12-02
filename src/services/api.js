@@ -1,7 +1,7 @@
 // GAS URL은 localStorage에서 동적으로 읽음 → 배포 URL이 바뀌어도 앱에서 직접 업데이트 가능
 const DEFAULT_URL = 'https://script.google.com/macros/s/AKfycbw4yMjgzqtWTzEoYKeIaVZyLLfqDSFh4VjwhTQ3MTDJ6k9nTBrI_DJInDszVRR9OF0buQ/exec';
 
-export const GAS_REQUIRED_VERSION = 61; // v6.1 권장
+export const GAS_REQUIRED_VERSION = 62; // v6.2 권장
 
 const META_STORAGE_KEY = 'goodalarm_program_meta_v1';
 
@@ -91,7 +91,23 @@ export const apiCall = async (payload) => {
     if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
     const rawText = await response.text();
     try {
-      return JSON.parse(rawText);
+      const parsed = JSON.parse(rawText);
+      // 구버전 GAS가 알 수 없는 액션에 빈 객체({})를 반환하는 경우 명시적으로 감지
+      if (parsed && typeof parsed === 'object' && Object.keys(parsed).length === 0) {
+        return {
+          success: false,
+          isLegacyGas: true,
+          message: '현재 연결된 GAS 백엔드가 구버전이어서 이 기능을 지원하지 않습니다.',
+        };
+      }
+      // 구버전 GAS가 { success: false, error: '...' } 형태로 반환하는 경우 message로 정규화
+      if (parsed && typeof parsed === 'object' && !parsed.message && parsed.error) {
+        return { ...parsed, message: String(parsed.error) };
+      }
+      if (parsed?.message && String(parsed.message).includes('알 수 없는 액션')) {
+        return { ...parsed, isLegacyGas: true };
+      }
+      return parsed;
     } catch {
       console.error('Non-JSON API Response:', rawText.slice(0, 200));
       return {
