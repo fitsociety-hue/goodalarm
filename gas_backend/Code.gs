@@ -22,14 +22,15 @@
 //  4. 배포 후 웹 앱 URL(/exec) 복사 → 대시보드 [시스템 연결]에 저장 → [전체 트리거 동기화] 클릭
 // =============================================================
 
-const GAS_VERSION = 62; // v6.2
+const GAS_VERSION = 63; // v6.3
 const TZ = 'Asia/Seoul';
+const SYSTEM_SHEET_NAMES = ['Users', 'ConfigsV2', 'Logs'];
 
 const CONFIG_HEADERS = [
   'configId', 'userId', 'name', 'sheetUrl', 'chatWebhook',
   'lastCheckedRow', 'startDate', 'endDate', 'weekdaysOnly', 'formTriggerId',
   'category', 'description', 'capacity', 'manager', 'formUrl',
-  'isActive', 'customMessage', 'createdAt'
+  'isActive', 'customMessage', 'createdAt', 'gasUrl', 'execMode'
 ];
 
 const LOG_HEADERS = ['timestamp', 'userId', 'message', 'configId'];
@@ -280,7 +281,9 @@ function parseConfigRow(row) {
     formUrl:        String(row[14] || '').trim(),
     isActive:       isActive,
     customMessage:  String(row[16] || ''),
-    createdAt:      row[17] ? (row[17] instanceof Date ? row[17].toISOString() : String(row[17])) : ''
+    createdAt:      row[17] ? (row[17] instanceof Date ? row[17].toISOString() : String(row[17])) : '',
+    gasUrl:         String(row[18] || '').trim(),
+    execMode:       String(row[19] || '').trim() || 'local'
   };
 }
 
@@ -320,6 +323,18 @@ function handleGetConfig({ userId }) {
   for (let i = 1; i < data.length; i++) {
     if (String(data[i][1]).trim() !== String(userId).trim()) continue;
     const cfg = parseConfigRow(data[i]);
+
+    // 개별 독립 GAS(execMode === 'external')로 운영되는 프로그램은 중앙 서버에서 시트를 열지 않음
+    if (cfg.execMode === 'external') {
+      configs.push({
+        ...cfg,
+        applicantCount: null,
+        pendingCount: 0,
+        sheetName: '',
+        sheetError: ''
+      });
+      continue;
+    }
 
     // 실시간 신청자 수 및 시트 상태 확인 (같은 스프레드시트는 캐시 재사용)
     let applicantCount = Math.max(0, cfg.lastCheckedRow - 1);
@@ -361,8 +376,9 @@ function handleGetConfig({ userId }) {
 // =============================================================
 function handleAddConfig(payload) {
   const {
-    userId, name, sheetUrl, chatWebhook, startDate, endDate, weekdaysOnly,
-    category, description, capacity, manager, formUrl, isActive, customMessage, initialMode
+    userId, configId: incomingConfigId, name, sheetUrl, chatWebhook, startDate, endDate, weekdaysOnly,
+    category, description, capacity, manager, formUrl, isActive, customMessage, initialMode,
+    gasUrl, isExternalGas
   } = payload;
 
   const validationErr = validateConfigInput(payload);
@@ -372,28 +388,39 @@ function handleAddConfig(payload) {
   if (!sheet) {
     return { success: false, message: '백엔드 시트(ConfigsV2)에 접근할 수 없습니다. GAS 편집기에서 reinstallAllTriggers를 실행해주세요.' };
   }
+
+  // 동일한 configId가 이미 존재하면 수정으로 안전하게 upsert
+  const desiredId = String(incomingConfigId || '').trim();
+  if (desiredId && findConfigRow(userId, desiredId)) {
+    return handleUpdateConfig({ ...payload, configId: desiredId });
+  }
+
   const cleanSheetUrl = String(sheetUrl).trim();
   const cleanName = String(name).trim();
   const cleanCategory = String(category || '프로그램').trim() || '프로그램';
   const cleanCapacity = Math.max(0, parseInt(capacity, 10) || 0);
   const activeVal = isActive === undefined ? true : Boolean(isActive);
   const includeExisting = initialMode === 'include_existing';
+  const cleanGasUrl = String(gasUrl || '').trim();
+  const execMode = isExternalGas ? 'external' : 'local';
 
   let ds = null;
   let lastCheckedRow = 0;
   let formTriggerId = '';
 
-  try {
-    ds = getTargetSheet(cleanSheetUrl);
-    lastCheckedRow = includeExisting ? 1 : ds.getLastRow();
-    formTriggerId = installFormTrigger(cleanSheetUrl);
-  } catch (e) {
-    const email = getServiceEmail();
-    const shareHint = email ? ` (스프레드시트 [공유]에서 ${email} 계정에 편집자 권한을 추가해주세요)` : ' (스프레드시트 공유 권한을 확인해주세요)';
-    return { success: false, message: `스프레드시트 접근 불가: ${e.message}${shareHint}` };
+  if (execMode === 'local') {
+    try {
+      ds = getTargetSheet(cleanSheetUrl);
+      lastCheckedRow = includeExisting ? 1 : ds.getLastRow();
+      formTriggerId = installFormTrigger(cleanSheetUrl);
+    } catch (e) {
+      const email = getServiceEmail();
+      const shareHint = email ? ` (스프레드시트 [공유]에서 ${email} 계정에 편집자 권한을 추가해주세요)` : ' (스프레드시트 공유 권한을 확인해주세요)';
+      return { success: false, message: `스프레드시트 접근 불가: ${e.message}${shareHint}` };
+    }
   }
 
-  const configId = Utilities.getUuid();
+  const configId = desiredId || Utilities.getUuid();
   const nowIso = new Date().toISOString();
 
   sheet.appendRow([
@@ -414,8 +441,18 @@ function handleAddConfig(payload) {
     String(formUrl || '').trim(),
     activeVal,
     String(customMessage || '').trim(),
-    nowIso
+    nowIso,
+    cleanGasUrl,
+    execMode
   ]);
+
+  if (execMode === 'external') {
+    return {
+      success: true,
+      configId,
+      message: `'${cleanName}' 개별 GAS 프로그램 목록 등록 완료`
+    };
+  }
 
   PropertiesService.getScriptProperties().setProperty('pollingChecked', '0');
 
@@ -460,7 +497,8 @@ function handleAddConfig(payload) {
 function handleUpdateConfig(payload) {
   const {
     userId, configId, name, sheetUrl, chatWebhook, startDate, endDate, weekdaysOnly,
-    category, description, capacity, manager, formUrl, isActive, customMessage
+    category, description, capacity, manager, formUrl, isActive, customMessage,
+    gasUrl, isExternalGas, upsertIfMissing
   } = payload;
 
   const validationErr = validateConfigInput(payload);
@@ -471,6 +509,8 @@ function handleUpdateConfig(payload) {
     return { success: false, message: '백엔드 시트(ConfigsV2)에 접근할 수 없습니다. GAS 편집기에서 reinstallAllTriggers를 실행해주세요.' };
   }
   const data = sheet.getDataRange().getValues();
+  const cleanGasUrl = String(gasUrl || '').trim();
+  const execMode = isExternalGas ? 'external' : 'local';
 
   for (let i = 1; i < data.length; i++) {
     if (String(data[i][0]).trim() !== String(configId).trim() || String(data[i][1]).trim() !== String(userId).trim()) {
@@ -478,13 +518,21 @@ function handleUpdateConfig(payload) {
     }
     const oldUrl = String(data[i][3] || '').trim();
     const newUrl = String(sheetUrl).trim();
+    const oldExecMode = String(data[i][19] || '').trim() || 'local';
     let lastCheckedRow = parseInt(data[i][5], 10) || 0;
     let formTriggerId = String(data[i][9] || '').trim();
 
-    if (oldUrl !== newUrl && newUrl) {
-      if (formTriggerId) removeFormTriggerIfUnused(formTriggerId, configId);
+    if (execMode === 'external') {
+      if (formTriggerId) {
+        removeFormTriggerIfUnused(formTriggerId, configId);
+        formTriggerId = '';
+      }
+    } else if ((oldUrl !== newUrl || oldExecMode === 'external' || !formTriggerId) && newUrl) {
+      if (formTriggerId && oldUrl !== newUrl) removeFormTriggerIfUnused(formTriggerId, configId);
       try {
-        lastCheckedRow = getTargetSheet(newUrl).getLastRow();
+        if (oldUrl !== newUrl || lastCheckedRow === 0) {
+          lastCheckedRow = getTargetSheet(newUrl).getLastRow();
+        }
         formTriggerId = installFormTrigger(newUrl);
       } catch (e) {
         return { success: false, message: `새 스프레드시트 접근 불가: ${e.message}` };
@@ -497,7 +545,7 @@ function handleUpdateConfig(payload) {
     const cleanCapacity = Math.max(0, parseInt(capacity, 10) || 0);
     const activeVal = isActive === undefined ? true : Boolean(isActive);
 
-    sheet.getRange(rowNum, 3, 1, 16).setValues([[
+    sheet.getRange(rowNum, 3, 1, 18).setValues([[
       String(name).trim(),
       newUrl,
       String(chatWebhook).trim(),
@@ -513,14 +561,21 @@ function handleUpdateConfig(payload) {
       String(formUrl || '').trim(),
       activeVal,
       String(customMessage || '').trim(),
-      existingCreatedAt
+      existingCreatedAt,
+      cleanGasUrl,
+      execMode
     ]]);
 
-    PropertiesService.getScriptProperties().setProperty('pollingChecked', '0');
-    appendLog(userId, `[${String(name).trim()}] 프로그램 설정이 수정되었습니다.`, configId);
-    return { success: true, message: '프로그램 설정이 저장되었습니다.' };
+    if (execMode === 'local') {
+      PropertiesService.getScriptProperties().setProperty('pollingChecked', '0');
+      appendLog(userId, `[${String(name).trim()}] 프로그램 설정이 수정되었습니다.`, configId);
+    }
+    return { success: true, configId, message: '프로그램 설정이 저장되었습니다.' };
   }
 
+  if (upsertIfMissing) {
+    return handleAddConfig(payload);
+  }
   return { success: false, message: '프로그램을 찾을 수 없습니다.' };
 }
 
@@ -596,8 +651,10 @@ function handleVerifySheet({ sheetUrl }) {
       : [];
     const applicantCount = totalRows > 1 ? countNonEmptyDataRows(ds.getDataRange().getValues()) : 0;
 
-    // 스프레드시트 내 모든 탭 목록 반환 (사용자가 원하는 탭을 클릭하여 독립 지정 가능)
-    const sheets = ss.getSheets().map(sh => {
+    // 스프레드시트 내 응답 시트 탭 목록 반환 (내부 DB 탭 Users/ConfigsV2/Logs 제외)
+    const userSheets = ss.getSheets().filter(sh => !SYSTEM_SHEET_NAMES.includes(sh.getName()));
+    const targetTabs = userSheets.length > 0 ? userSheets : ss.getSheets();
+    const sheets = targetTabs.map(sh => {
       const shRows = sh.getLastRow();
       return {
         gid: sh.getSheetId(),
@@ -913,6 +970,7 @@ function handleTestWebhook({ userId, configId }) {
 //  ★ 공통 발송 가능 여부 검증 (즉시 알람 & 폴링 100% 동일 규칙)
 // =============================================================
 function shouldSendNow(cfg, todayStr, day, hour) {
+  if (cfg.execMode === 'external') return { ok: false, reason: '개별 GAS에서 독립 실행' };
   if (!cfg.isActive) return { ok: false, reason: '일시정지 상태' };
   if (!cfg.sheetUrl || !cfg.chatWebhook) return { ok: false, reason: 'URL/웹훅 없음' };
   if (cfg.startDate && todayStr < cfg.startDate) return { ok: false, reason: '시작일 미도래' };
@@ -1007,7 +1065,7 @@ function onFormSubmitHandler(e) {
 
     const cfgData = cfgSheet.getDataRange().getValues();
     const { todayStr, day, hour } = getNowKstParts();
-    const firstSheetId = ss.getSheets()[0].getSheetId();
+    const firstSheetId = getTargetSheetFromSs(ss, '').getSheetId();
 
     for (let i = 1; i < cfgData.length; i++) {
       const cfg = parseConfigRow(cfgData[i]);
@@ -1066,7 +1124,7 @@ function checkAndSendAlarms() {
       const allTriggers = ScriptApp.getProjectTriggers();
       for (let i = 1; i < data.length; i++) {
         const cfg = parseConfigRow(data[i]);
-        if (!cfg.sheetUrl || !cfg.isActive) continue;
+        if (!cfg.sheetUrl || !cfg.isActive || cfg.execMode === 'external') continue;
         const isActiveTrigger = cfg.formTriggerId && allTriggers.some(t => t.getUniqueId() === cfg.formTriggerId);
         if (!isActiveTrigger) {
           const newId = installFormTrigger(cfg.sheetUrl);
@@ -1122,11 +1180,11 @@ function reinstallAllTriggers() {
       if (t.getHandlerFunction() === 'onFormSubmitHandler') ScriptApp.deleteTrigger(t);
     });
     for (let i = 1; i < data.length; i++) {
-      const sheetUrl = String(data[i][3] || '').trim();
-      if (!sheetUrl) continue;
-      const newId = installFormTrigger(sheetUrl);
+      const cfg = parseConfigRow(data[i]);
+      if (!cfg.sheetUrl || cfg.execMode === 'external') continue;
+      const newId = installFormTrigger(cfg.sheetUrl);
       sheet.getRange(i + 1, 10).setValue(newId || '');
-      Logger.log(`✅ [${data[i][2]}] 폼 트리거: ${newId || '실패'}`);
+      Logger.log(`✅ [${cfg.name}] 폼 트리거: ${newId || '실패'}`);
     }
   }
 
@@ -1222,7 +1280,8 @@ function getTargetSheetFromSs(ss, url) {
     const found = ss.getSheets().find(s => s.getSheetId() === gid);
     if (found) return found;
   }
-  return ss.getSheets()[0];
+  const firstUserSheet = ss.getSheets().find(s => !SYSTEM_SHEET_NAMES.includes(s.getName()));
+  return firstUserSheet || ss.getSheets()[0];
 }
 
 function getTargetSheet(url) {

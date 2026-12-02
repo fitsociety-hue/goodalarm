@@ -1,26 +1,37 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import {
-  addConfigApi, updateConfigApi, verifySheetApi, testWebhookDirectApi,
-  checkGasVersionApi, getBaseUrl, setBaseUrl,
-  getCachedServiceEmail, setCachedServiceEmail, saveLocalProgramMeta,
+  saveProgramWithGas, verifySheetApi, testWebhookDirectApi,
+  checkGasVersionApi, GAS_REQUIRED_VERSION,
 } from '../services/api';
 import {
   PROGRAM_CATEGORIES, buildPreviewMessage, formatDateLabel, setSheetUrlGid,
 } from '../utils/programHelpers';
 import {
   ArrowLeft, Save, RefreshCw, CheckCircle2, AlertCircle, FileSpreadsheet,
-  BellRing, FolderPlus, MessageSquare, Link2, Wifi, Copy, Layers, Sparkles, Settings, Check,
+  BellRing, FolderPlus, MessageSquare, Link2, Wifi, Copy, Layers, Server,
 } from 'lucide-react';
+
+function getGasUrlError(rawUrl) {
+  const url = String(rawUrl || '').trim();
+  if (!url) return ''; // 비워두면 기본 공용 GAS 사용
+  if (!url.includes('script.google.com')) {
+    return '올바른 GAS 웹 앱 URL(https://script.google.com/macros/s/.../exec)을 입력해주세요.';
+  }
+  if (!url.endsWith('/exec')) {
+    return 'GAS 웹 앱 URL은 반드시 /exec 로 끝나야 합니다. (배포 관리에서 웹 앱 URL을 복사해주세요)';
+  }
+  return '';
+}
 
 function getSheetUrlError(rawUrl) {
   const url = String(rawUrl || '').trim();
   if (!url) return '구글 폼 응답 스프레드시트 URL을 입력해주세요.';
   if (url.includes('script.google.com')) {
-    return '구글 앱스 스크립트(GAS) 배포 URL이 입력되었습니다. 여기에는 설문 응답이 저장되는 구글 스프레드시트 주소(https://docs.google.com/spreadsheets/d/...)를 입력해주세요. (GAS 배포 URL은 메인 화면 우측 상단 [시스템 연결]에 1회만 등록합니다.)';
+    return 'GAS 배포 URL은 위 [2. 개별 GAS 백엔드 연동] 칸에 입력하고, 이 칸에는 설문 응답이 저장되는 구글 스프레드시트 URL(https://docs.google.com/spreadsheets/d/...)을 입력해주세요.';
   }
   if (url.includes('docs.google.com/forms') || url.includes('forms.gle')) {
-    return '구글 설문지 주소가 입력되었습니다. 구글 설문지 [응답] 탭 → [Sheets에서 보기]로 열린 스프레드시트 주소(https://docs.google.com/spreadsheets/d/...)를 입력해주세요.';
+    return '구글 설문지 주소가 입력되었습니다. 설문지 [응답] 탭 → [Sheets에서 보기]로 열린 스프레드시트 주소(https://docs.google.com/spreadsheets/d/...)를 입력해주세요.';
   }
   if (!url.includes('docs.google.com/spreadsheets')) {
     return '올바른 구글 스프레드시트 URL(https://docs.google.com/spreadsheets/d/...)을 입력해주세요.';
@@ -33,13 +44,14 @@ export default function ConfigForm() {
   const location = useLocation();
   const [user, setUser] = useState(null);
   const [saving, setSaving] = useState(false);
+
+  const [checkingGas, setCheckingGas] = useState(false);
+  const [gasCheckInfo, setGasCheckInfo] = useState(null);
+
   const [verifying, setVerifying] = useState(false);
-  const [testingWebhook, setTestingWebhook] = useState(false);
   const [sheetInfo, setSheetInfo] = useState(null);
-  const [serviceEmail, setServiceEmail] = useState(() => getCachedServiceEmail());
-  const [showGasBar, setShowGasBar] = useState(false);
-  const [gasUrlInput, setGasUrlInput] = useState(() => getBaseUrl());
-  const [savingGasUrl, setSavingGasUrl] = useState(false);
+  const [testingWebhook, setTestingWebhook] = useState(false);
+
   const [message, setMessage] = useState({ type: '', text: '' });
   const [fieldErrors, setFieldErrors] = useState({});
   const [submitError, setSubmitError] = useState('');
@@ -57,6 +69,7 @@ export default function ConfigForm() {
         manager: existingConfig.manager || '',
         capacity: existingConfig.capacity ? String(existingConfig.capacity) : '',
         description: existingConfig.description || '',
+        gasUrl: existingConfig.gasUrl || '',
         formUrl: existingConfig.formUrl || '',
         sheetUrl: existingConfig.sheetUrl || '',
         chatWebhook: existingConfig.chatWebhook || '',
@@ -75,6 +88,7 @@ export default function ConfigForm() {
       manager: '',
       capacity: '',
       description: '',
+      gasUrl: '',
       formUrl: '',
       sheetUrl: '',
       chatWebhook: '',
@@ -115,6 +129,10 @@ export default function ConfigForm() {
   const handleConfigChange = (e) => {
     const { name, value, type, checked } = e.target;
     if (name === 'capacity' && value !== '' && !/^\d*$/.test(value)) return;
+    if (name === 'gasUrl') {
+      setGasCheckInfo(null);
+      setSheetInfo(null);
+    }
     if (name === 'sheetUrl') setSheetInfo(null);
     setCurrentConfig((prev) => ({ ...prev, [name]: type === 'checkbox' ? checked : value }));
     if (fieldErrors[name]) {
@@ -123,7 +141,53 @@ export default function ConfigForm() {
     if (submitError) setSubmitError('');
   };
 
+  const handleCheckProgramGas = async () => {
+    const gasErr = getGasUrlError(currentConfig.gasUrl);
+    if (gasErr) {
+      setFieldErrors((prev) => ({ ...prev, gasUrl: gasErr }));
+      showMessage('error', gasErr);
+      return;
+    }
+    setCheckingGas(true);
+    setGasCheckInfo(null);
+    setFieldErrors((prev) => ({ ...prev, gasUrl: '' }));
+    const targetGas = currentConfig.gasUrl.trim();
+    try {
+      const res = await checkGasVersionApi(targetGas);
+      if (res?.success && res?.version) {
+        const verStr = `v${(res.version / 10).toFixed(1)}`;
+        const isLatest = res.version >= GAS_REQUIRED_VERSION;
+        const info = {
+          success: true,
+          version: res.version,
+          serviceEmail: res.serviceEmail || '',
+          message: isLatest
+            ? `GAS 연결 정상! (${targetGas ? '개별 독립 GAS' : '기본 공용 GAS'} · Backend ${verStr})`
+            : `GAS 연결됨 (${verStr} · 최신 v${(GAS_REQUIRED_VERSION / 10).toFixed(1)} 권장)`,
+        };
+        setGasCheckInfo(info);
+        showMessage('success', info.message);
+      } else {
+        const errMsg = res?.message || 'GAS 연결을 확인할 수 없습니다. 배포 설정(실행 주체: 나 / 액세스: 모든 사용자)을 확인해주세요.';
+        setGasCheckInfo({ success: false, message: errMsg });
+        showMessage('error', errMsg);
+      }
+    } catch {
+      const errMsg = 'GAS 서버 통신 오류가 발생했습니다.';
+      setGasCheckInfo({ success: false, message: errMsg });
+      showMessage('error', errMsg);
+    } finally {
+      setCheckingGas(false);
+    }
+  };
+
   const runVerifySheet = async (targetUrl) => {
+    const gasErr = getGasUrlError(currentConfig.gasUrl);
+    if (gasErr) {
+      setFieldErrors((prev) => ({ ...prev, gasUrl: gasErr }));
+      showMessage('error', gasErr);
+      return;
+    }
     const sheetErr = getSheetUrlError(targetUrl);
     if (sheetErr) {
       setFieldErrors((prev) => ({ ...prev, sheetUrl: sheetErr }));
@@ -133,19 +197,16 @@ export default function ConfigForm() {
     }
     setVerifying(true);
     setFieldErrors((prev) => ({ ...prev, sheetUrl: '' }));
+    const targetGas = currentConfig.gasUrl.trim();
     try {
-      const res = await verifySheetApi(targetUrl.trim());
-      if (res?.serviceEmail) {
-        setServiceEmail(res.serviceEmail);
-        setCachedServiceEmail(res.serviceEmail);
-      }
+      const res = await verifySheetApi(targetUrl.trim(), targetGas);
       if (res?.success) {
         setSheetInfo(res);
         showMessage('success', res.message);
-      } else if (res?.isLegacyGas || !res || Object.keys(res).length === 0 || res?.message?.includes('알 수 없는 액션')) {
-        const notice = '스프레드시트 공유 권한 문제가 아닙니다! 현재 연결된 GAS 백엔드가 구버전이어서 [연결 확인] 미리보기를 지원하지 않습니다. 지금 바로 하단 [프로그램 생성 및 알람 활성화]로 저장하거나, 최신 Code.gs(v6.2)를 GAS에 배포 후 대시보드 우측 상단 [시스템 연결]에 새 배포 URL을 저장해주세요.';
+      } else if (res?.isLegacyGas || res?.message?.includes('알 수 없는 액션')) {
+        const notice = '연결된 GAS 백엔드가 구버전이어서 [시트 연결 확인] 미리보기를 지원하지 않습니다. 위 [2. 개별 GAS 백엔드 연동]에 최신 Code.gs(v6.3) 배포 URL을 입력하거나, 바로 하단 저장 버튼을 눌러 등록하세요.';
         setSheetInfo({ success: false, legacyNotice: true, message: notice });
-        showMessage('error', '현재 연결된 GAS 백엔드가 구버전입니다. 아래 안내를 확인해주세요.');
+        showMessage('error', '연결된 GAS가 구버전입니다. 개별 GAS URL에 최신 배포 URL을 입력해주세요.');
       } else {
         const errMsg = res?.message || '스프레드시트에 접근할 수 없습니다.';
         setSheetInfo({ success: false, message: errMsg });
@@ -165,6 +226,12 @@ export default function ConfigForm() {
   };
 
   const handleTestWebhookDirect = async () => {
+    const gasErr = getGasUrlError(currentConfig.gasUrl);
+    if (gasErr) {
+      setFieldErrors((prev) => ({ ...prev, gasUrl: gasErr }));
+      showMessage('error', gasErr);
+      return;
+    }
     const webhook = currentConfig.chatWebhook.trim();
     if (!webhook || !webhook.startsWith('https://')) {
       const errMsg = '올바른 구글 챗 웹훅 URL(https://chat.googleapis.com/...)을 먼저 입력해주세요.';
@@ -179,9 +246,9 @@ export default function ConfigForm() {
         name: currentConfig.name.trim() || '새 프로그램',
         category: currentConfig.category,
         manager: currentConfig.manager.trim(),
-      });
-      if (res?.isLegacyGas || res?.message?.includes('알 수 없는 액션')) {
-        showMessage('error', '저장 전 사전 웹훅 테스트는 최신 GAS(v6.2) 배포 후 사용할 수 있습니다. 먼저 저장한 뒤 대시보드에서 테스트해주세요.');
+      }, currentConfig.gasUrl.trim());
+      if (res?.isLegacyGas) {
+        showMessage('error', '저장 전 사전 웹훅 테스트는 최신 GAS(v6.3) 배포 후 사용할 수 있습니다.');
       } else {
         showMessage(res?.success ? 'success' : 'error', res?.message || '웹훅 테스트 실패');
       }
@@ -192,43 +259,12 @@ export default function ConfigForm() {
     }
   };
 
-  const handleCopyServiceEmail = async () => {
-    if (!serviceEmail) return;
+  const handleCopyText = async (text, label) => {
     try {
-      await navigator.clipboard.writeText(serviceEmail);
-      showMessage('success', '백엔드 공유용 구글 계정이 복사되었습니다.');
+      await navigator.clipboard.writeText(text);
+      showMessage('success', `${label} 복사되었습니다.`);
     } catch {
       showMessage('error', '복사에 실패했습니다.');
-    }
-  };
-
-  const handleSaveGasUrlAndRetry = async (retrySheet = true) => {
-    const cleanGas = gasUrlInput.trim();
-    if (!cleanGas.includes('script.google.com') || !cleanGas.endsWith('/exec')) {
-      showMessage('error', '올바른 GAS 웹 앱 URL(https://script.google.com/macros/s/.../exec)을 입력해주세요.');
-      return;
-    }
-    setSavingGasUrl(true);
-    try {
-      setBaseUrl(cleanGas);
-      const verRes = await checkGasVersionApi();
-      if (verRes?.serviceEmail) {
-        setServiceEmail(verRes.serviceEmail);
-        setCachedServiceEmail(verRes.serviceEmail);
-      }
-      if (verRes?.success && verRes?.version) {
-        showMessage('success', `✅ 새 GAS URL이 저장되었습니다! (Backend v${(verRes.version / 10).toFixed(1)})`);
-        setShowGasBar(false);
-      } else {
-        showMessage('error', 'GAS URL은 저장되었으나 버전을 확인할 수 없습니다. 배포 설정(새 버전 / 모든 사용자)을 확인해주세요.');
-      }
-      if (retrySheet && currentConfig.sheetUrl.trim()) {
-        await runVerifySheet(currentConfig.sheetUrl);
-      }
-    } catch {
-      showMessage('error', 'GAS 연결 확인 중 오류가 발생했습니다.');
-    } finally {
-      setSavingGasUrl(false);
     }
   };
 
@@ -236,6 +272,10 @@ export default function ConfigForm() {
     const errors = {};
     if (!currentConfig.name.trim()) {
       errors.name = '프로그램 / 교육 / 행사명을 입력해주세요.';
+    }
+    const gasErr = getGasUrlError(currentConfig.gasUrl);
+    if (gasErr) {
+      errors.gasUrl = gasErr;
     }
     if (currentConfig.formUrl.trim() && !/^https?:\/\//i.test(currentConfig.formUrl.trim())) {
       errors.formUrl = '구글 설문지 링크는 https:// 로 시작하는 전체 URL을 입력해주세요.';
@@ -285,6 +325,7 @@ export default function ConfigForm() {
       name: currentConfig.name.trim(),
       manager: currentConfig.manager.trim(),
       description: currentConfig.description.trim(),
+      gasUrl: currentConfig.gasUrl.trim(),
       formUrl: currentConfig.formUrl.trim(),
       sheetUrl: currentConfig.sheetUrl.trim(),
       chatWebhook: currentConfig.chatWebhook.trim(),
@@ -294,24 +335,13 @@ export default function ConfigForm() {
 
     setSaving(true);
     try {
-      const res = currentConfig.configId
-        ? await updateConfigApi(user.userId, currentConfig.configId, payload)
-        : await addConfigApi(user.userId, payload);
-
+      const res = await saveProgramWithGas(user.userId, payload, existingConfig);
       if (res && res.success) {
-        const metaKey = res.configId || currentConfig.configId || payload.sheetUrl;
-        saveLocalProgramMeta(metaKey, payload);
-        if (payload.sheetUrl) saveLocalProgramMeta(payload.sheetUrl, payload);
-
         navigate(returnTo, {
           state: { toast: { type: 'success', text: res.message || '저장되었습니다.' } },
         });
-      } else if (res && Object.keys(res).length === 0) {
-        const msg = '🚫 GAS 서버 응답이 비어 있습니다. 대시보드 우측 상단 [시스템 연결]에서 GAS URL을 확인해주세요.';
-        setSubmitError(msg);
-        showMessage('error', msg);
       } else {
-        const msg = res?.message || '저장에 실패했습니다. 입력값 및 시트 공유 권한을 확인해주세요.';
+        const msg = res?.message || '저장에 실패했습니다. 개별 GAS URL과 시트 권한을 확인해주세요.';
         setSubmitError(msg);
         showMessage('error', msg);
       }
@@ -344,75 +374,18 @@ export default function ConfigForm() {
       )}
 
       <div className="container-narrow animate-fade-in">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '1.15rem' }}>
-          <button onClick={() => navigate(returnTo)} className="btn btn-secondary btn-sm">
-            <ArrowLeft size={16} /> 돌아가기
-          </button>
-          <button type="button" onClick={() => setShowGasBar((v) => !v)} className="btn btn-secondary btn-sm">
-            <Settings size={14} /> GAS 배포 URL 설정 {showGasBar ? '▲' : '▼'}
-          </button>
-        </div>
-
-        {/* ── 폼 이탈 없이 바로 GAS 배포 URL 변경 가능 ── */}
-        {showGasBar && (
-          <div className="glass-panel" style={{ marginBottom: '1.15rem', padding: '1rem 1.25rem', border: '1px solid #C7D2FE' }}>
-            <div style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--primary)', marginBottom: '0.45rem' }}>
-              ⚙️ GAS 백엔드 웹 앱 배포 URL 설정 (입력 중인 폼 내용은 유지됩니다)
-            </div>
-            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-              <input
-                type="text"
-                className="input-field"
-                value={gasUrlInput}
-                onChange={(e) => setGasUrlInput(e.target.value)}
-                placeholder="https://script.google.com/macros/s/.../exec"
-                style={{ flex: 1, minWidth: '240px', fontSize: '0.82rem', padding: '0.5rem 0.7rem' }}
-              />
-              <button
-                type="button"
-                onClick={() => handleSaveGasUrlAndRetry(true)}
-                disabled={savingGasUrl}
-                className="btn btn-sm"
-              >
-                {savingGasUrl ? <><RefreshCw size={13} className="spin-icon" /> 확인 중...</> : <><Check size={13} /> 저장 및 연결 확인</>}
-              </button>
-            </div>
-          </div>
-        )}
+        <button onClick={() => navigate(returnTo)} className="btn btn-secondary btn-sm" style={{ marginBottom: '1.15rem' }}>
+          <ArrowLeft size={16} /> 돌아가기
+        </button>
 
         <section className="glass-panel">
-          <div style={{ borderBottom: '1px solid var(--border-subtle)', paddingBottom: '1rem', marginBottom: '1.25rem' }}>
+          <div style={{ borderBottom: '1px solid var(--border-subtle)', paddingBottom: '1rem', marginBottom: '1.35rem' }}>
             <h1 style={{ fontSize: '1.45rem', color: 'var(--primary)', marginBottom: '0.25rem' }}>
               {currentConfig.configId ? '프로그램 · 교육 설정 수정' : '새 프로그램 · 교육 만들기'}
             </h1>
             <p style={{ fontSize: '0.88rem', margin: 0 }}>
-              개별 구글 폼 응답 스프레드시트와 구글 챗 웹훅을 연결하면 프로그램별로 독립된 실시간 알람이 작동합니다.
+              교육·프로그램·행사별로 <strong>개별 GAS 배포 URL</strong>, <strong>응답 스프레드시트 URL</strong>, <strong>구글 챗 웹훅</strong>을 독립적으로 설정하고 관리합니다.
             </p>
-          </div>
-
-          {/* ── 독립 연동 안내 배너 ── */}
-          <div style={{
-            background: '#EEF2FF', border: '1px solid #C7D2FE', borderRadius: '10px',
-            padding: '0.85rem 1rem', marginBottom: '1.35rem', fontSize: '0.83rem', color: '#3730A3', lineHeight: 1.6
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 700, marginBottom: '0.25rem' }}>
-              <Sparkles size={15} /> 프로그램별 독립 알람 자동 연동
-            </div>
-            <div>
-              별도의 GAS 배포 없이, 아래에 <strong>이 프로그램의 구글 폼 응답 스프레드시트 URL</strong>과 <strong>구글 챗 웹훅 URL</strong>만 입력하면
-              다른 교육·행사와 완전히 분리되어 독립적으로 알람을 발송합니다.
-            </div>
-            {serviceEmail && (
-              <div style={{ marginTop: '0.5rem', display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
-                <span>타 계정 시트 공유 대상:</span>
-                <code style={{ background: 'white', padding: '0.15rem 0.45rem', borderRadius: '5px', border: '1px solid #C7D2FE', color: 'var(--primary)' }}>
-                  {serviceEmail}
-                </code>
-                <button type="button" onClick={handleCopyServiceEmail} className="btn btn-secondary btn-sm" style={{ padding: '0.2rem 0.55rem', fontSize: '0.74rem' }}>
-                  <Copy size={11} /> 복사
-                </button>
-              </div>
-            )}
           </div>
 
           <form onSubmit={saveConfig} noValidate style={{ display: 'flex', flexDirection: 'column', gap: '1.35rem' }}>
@@ -471,7 +444,7 @@ export default function ConfigForm() {
                     id="manager"
                     name="manager"
                     className="input-field"
-                    placeholder="예: 전략기획팀 홍길동"
+                    placeholder="예: 전략기획팀 김용필"
                     value={currentConfig.manager}
                     onChange={handleConfigChange}
                   />
@@ -504,10 +477,79 @@ export default function ConfigForm() {
               </div>
             </div>
 
-            {/* ── 섹션 2: 구글 설문 · 스프레드시트 연동 ── */}
+            {/* ── 섹션 2: 개별 GAS 백엔드 연동 ── */}
+            <div className="form-section" style={{ borderColor: '#C7D2FE', background: 'rgba(238,242,255,0.45)' }}>
+              <div className="form-section-title">
+                <Server size={18} /> 2. 개별 GAS 웹 앱 URL 설정 (프로그램별 독립 실행)
+              </div>
+
+              <div className="input-group" style={{ marginBottom: 0 }}>
+                <label htmlFor="gasUrl">
+                  이 프로그램 전용 GAS 배포 URL <span style={{ fontWeight: 500, color: 'var(--text-muted)' }}>(권장 · 비워두면 기본 서버 사용)</span>
+                </label>
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <input
+                    type="text"
+                    id="gasUrl"
+                    name="gasUrl"
+                    className={`input-field ${fieldErrors.gasUrl ? 'input-error' : ''}`}
+                    style={{ flex: 1, minWidth: '240px', fontSize: '0.86rem' }}
+                    placeholder="https://script.google.com/macros/s/.../exec"
+                    value={currentConfig.gasUrl}
+                    onChange={handleConfigChange}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCheckProgramGas}
+                    disabled={checkingGas}
+                    className="btn btn-secondary"
+                  >
+                    {checkingGas ? <><RefreshCw size={14} className="spin-icon" /> 확인 중...</> : 'GAS 연결 확인'}
+                  </button>
+                </div>
+
+                {fieldErrors.gasUrl ? (
+                  <div className="field-error-text"><AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} /> {fieldErrors.gasUrl}</div>
+                ) : (
+                  <small style={{ color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+                    이 프로그램 스프레드시트에서 <strong>확장 프로그램 → Apps Script</strong>에 <code>Code.gs</code> 배포 후 발급된 <code>/exec</code> URL을 입력하세요.<br />
+                    <span style={{ color: '#4338CA', fontWeight: 600 }}>
+                      ★ 배포 필수 설정: [다음 사용자 인증 정보로 실행: 나] + [액세스 권한: 모든 사용자]
+                    </span>
+                  </small>
+                )}
+
+                {gasCheckInfo && (
+                  <div style={{
+                    marginTop: '0.65rem',
+                    padding: '0.75rem 0.9rem',
+                    borderRadius: '8px',
+                    fontSize: '0.83rem',
+                    background: gasCheckInfo.success ? '#ECFDF5' : '#FEF2F2',
+                    border: `1px solid ${gasCheckInfo.success ? '#A7F3D0' : '#FECACA'}`,
+                    color: gasCheckInfo.success ? '#065F46' : '#B91C1C',
+                  }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 700 }}>
+                      {gasCheckInfo.success ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}
+                      {gasCheckInfo.message}
+                    </div>
+                    {gasCheckInfo.serviceEmail && (
+                      <div style={{ marginTop: '0.35rem', display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap', fontSize: '0.78rem' }}>
+                        <span>실행 구글 계정: <strong>{gasCheckInfo.serviceEmail}</strong></span>
+                        <button type="button" onClick={() => handleCopyText(gasCheckInfo.serviceEmail, '실행 계정이')} className="btn btn-secondary btn-sm" style={{ padding: '0.15rem 0.45rem', fontSize: '0.72rem' }}>
+                          <Copy size={11} /> 복사
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* ── 섹션 3: 구글 설문 · 스프레드시트 연동 ── */}
             <div className="form-section">
               <div className="form-section-title">
-                <FileSpreadsheet size={18} /> 2. 구글 설문 · 응답 스프레드시트 연동 (독립 수집원)
+                <FileSpreadsheet size={18} /> 3. 구글 설문 · 응답 스프레드시트 연동
               </div>
 
               <div className="input-group">
@@ -551,14 +593,14 @@ export default function ConfigForm() {
                     disabled={verifying}
                     className="btn btn-secondary"
                   >
-                    {verifying ? <><RefreshCw size={15} className="spin-icon" /> 확인 중...</> : '연결 확인'}
+                    {verifying ? <><RefreshCw size={15} className="spin-icon" /> 확인 중...</> : '시트 연결 확인'}
                   </button>
                 </div>
                 {fieldErrors.sheetUrl ? (
                   <div className="field-error-text"><AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} /> {fieldErrors.sheetUrl}</div>
                 ) : (
                   <small style={{ color: 'var(--text-muted)' }}>
-                    구글 설문지 <strong>[응답] 탭 → [Sheets에서 보기]</strong>로 열린 <code>https://docs.google.com/spreadsheets/d/...</code> 주소를 붙여넣고 <strong>[연결 확인]</strong>을 눌러주세요.
+                    구글 설문지 <strong>[응답] 탭 → [Sheets에서 보기]</strong>로 열린 <code>https://docs.google.com/spreadsheets/d/...</code> 주소를 붙여넣고 <strong>[시트 연결 확인]</strong>을 눌러주세요.
                   </small>
                 )}
 
@@ -572,42 +614,10 @@ export default function ConfigForm() {
                     border: `1px solid ${sheetInfo.success ? '#A7F3D0' : sheetInfo.legacyNotice ? '#FDE68A' : '#FECACA'}`,
                     color: sheetInfo.success ? '#065F46' : sheetInfo.legacyNotice ? '#92400E' : '#B91C1C',
                   }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 700, marginBottom: sheetInfo.success || sheetInfo.legacyNotice ? '0.45rem' : 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 700, marginBottom: sheetInfo.success ? '0.4rem' : 0 }}>
                       {sheetInfo.success ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
                       {sheetInfo.message}
                     </div>
-
-                    {/* 구버전 GAS 감지 시 입력 중인 폼에서 이탈하지 않고 바로 새 GAS URL 저장 가능 */}
-                    {sheetInfo.legacyNotice && (
-                      <div style={{
-                        marginTop: '0.6rem', paddingTop: '0.65rem', borderTop: '1px solid #FDE68A',
-                        display: 'flex', flexDirection: 'column', gap: '0.45rem'
-                      }}>
-                        <label htmlFor="inlineGasUrl" style={{ fontSize: '0.8rem', fontWeight: 700, color: '#92400E' }}>
-                          새 GAS v6.2 배포 URL 입력 (입력 중인 내용은 그대로 유지됩니다)
-                        </label>
-                        <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-                          <input
-                            id="inlineGasUrl"
-                            type="text"
-                            className="input-field"
-                            value={gasUrlInput}
-                            onChange={(e) => setGasUrlInput(e.target.value)}
-                            placeholder="https://script.google.com/macros/s/.../exec"
-                            style={{ flex: 1, minWidth: '220px', fontSize: '0.8rem', padding: '0.45rem 0.65rem' }}
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleSaveGasUrlAndRetry(true)}
-                            disabled={savingGasUrl}
-                            className="btn btn-sm"
-                            style={{ background: '#D97706' }}
-                          >
-                            {savingGasUrl ? <><RefreshCw size={13} className="spin-icon" /> 저장 중...</> : '저장 후 다시 연결 확인'}
-                          </button>
-                        </div>
-                      </div>
-                    )}
 
                     {sheetInfo.success && sheetInfo.headers?.length > 0 && (
                       <div style={{ fontSize: '0.79rem', color: '#047857', marginBottom: sheetInfo.sheets?.length > 1 ? '0.65rem' : 0 }}>
@@ -619,7 +629,7 @@ export default function ConfigForm() {
                     {sheetInfo.success && sheetInfo.sheets?.length > 1 && (
                       <div style={{ paddingTop: '0.55rem', borderTop: '1px solid #A7F3D0' }}>
                         <div style={{ fontSize: '0.79rem', fontWeight: 700, marginBottom: '0.4rem', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
-                          <Layers size={13} /> 이 스프레드시트의 시트 탭 선택 (선택한 탭만 독립 모니터링):
+                          <Layers size={13} /> 모니터링할 시트 탭 선택:
                         </div>
                         <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
                           {sheetInfo.sheets.map((tab) => {
@@ -645,10 +655,10 @@ export default function ConfigForm() {
               </div>
             </div>
 
-            {/* ── 섹션 3: 구글 챗 알람 설정 ── */}
+            {/* ── 섹션 4: 구글 챗 알람 설정 ── */}
             <div className="form-section">
               <div className="form-section-title">
-                <BellRing size={18} /> 3. 구글 챗 독립 알람 설정
+                <BellRing size={18} /> 4. 구글 챗 독립 알람 설정
               </div>
 
               <div className="input-group">

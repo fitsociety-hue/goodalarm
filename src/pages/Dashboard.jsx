@@ -1,10 +1,8 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import {
-  getConfigApi, deleteConfigApi, toggleConfigStatusApi, getLogsApi, testWebhookApi,
-  checkGasVersionApi, syncAllTriggersApi, getBaseUrl, setBaseUrl,
-  getCachedServiceEmail, setCachedServiceEmail, mergeLocalProgramMeta,
-  deleteLocalProgramMeta, GAS_REQUIRED_VERSION,
+  fetchAllProgramsAndLogs, deleteProgramWithGas, toggleProgramStatusWithGas,
+  testWebhookApi, isIndependentGasUrl,
 } from '../services/api';
 import {
   PROGRAM_CATEGORIES, getCategoryMeta, getProgramStatus, getCapacityPercentage,
@@ -12,8 +10,8 @@ import {
 } from '../utils/programHelpers';
 import {
   LogOut, RefreshCw, Bell, Activity, Plus, Edit2, Trash2, Calendar, Zap, Wifi,
-  AlertTriangle, Check, Clock, Search, FolderKanban, Users, Play, Pause,
-  ArrowRight, Link2, CheckCircle2, UserCheck, Settings, FileSpreadsheet, Copy, X,
+  Clock, Search, FolderKanban, Users, Play, Pause, ArrowRight, Link2,
+  CheckCircle2, UserCheck, FileSpreadsheet, Server,
 } from 'lucide-react';
 
 export default function Dashboard() {
@@ -25,15 +23,6 @@ export default function Dashboard() {
 
   const [testLoading, setTestLoading] = useState({});
   const [toggleLoading, setToggleLoading] = useState({});
-
-  // GAS 시스템 설정 모달 상태 (메인 페이지 배너 대신 모달로 분리)
-  const [gasOutdated, setGasOutdated] = useState(false);
-  const [gasVersion, setGasVersion] = useState(null);
-  const [serviceEmail, setServiceEmail] = useState(() => getCachedServiceEmail());
-  const [isGasModalOpen, setIsGasModalOpen] = useState(false);
-  const [gasUrlInput, setGasUrlInput] = useState('');
-  const [urlSaved, setUrlSaved] = useState(false);
-  const [syncingTriggers, setSyncingTriggers] = useState(false);
 
   // 프로그램 필터링 상태
   const [statusTab, setStatusTab] = useState('active'); // active | paused | expired | all
@@ -60,50 +49,21 @@ export default function Dashboard() {
     toastTimer.current = setTimeout(() => setMessage({ type: '', text: '' }), 6000);
   }, []);
 
-  const checkGasVersion = useCallback(async () => {
+  const loadData = useCallback(async (userId, silent = false) => {
+    if (!silent) setLoading(true);
     try {
-      const res = await checkGasVersionApi();
-      const ver = res?.version || null;
-      setGasVersion(ver);
-      setGasOutdated(!ver || ver < GAS_REQUIRED_VERSION);
-      if (res?.serviceEmail) {
-        setServiceEmail(res.serviceEmail);
-        setCachedServiceEmail(res.serviceEmail);
+      const res = await fetchAllProgramsAndLogs(userId);
+      if (res?.success) {
+        setConfigs(res.configs || []);
+        setLogs(res.logs || []);
       }
-    } catch {
-      setGasVersion(null);
-      setGasOutdated(true);
-    }
-  }, []);
-
-  const loadData = useCallback(async (userId) => {
-    setLoading(true);
-    try {
-      const [configRes, logsRes] = await Promise.all([getConfigApi(userId), getLogsApi(userId)]);
-      if (configRes?.success) {
-        const merged = mergeLocalProgramMeta(configRes.configs || []);
-        setConfigs(merged);
-      }
-      if (logsRes?.success) setLogs(logsRes.logs || []);
       setLastRefresh(new Date());
     } catch {
-      showMessage('error', '데이터를 불러오는데 실패했습니다.');
+      if (!silent) showMessage('error', '데이터를 불러오는데 실패했습니다.');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [showMessage]);
-
-  const loadLogs = useCallback(async (userId) => {
-    try {
-      const res = await getLogsApi(userId);
-      if (res?.success) {
-        setLogs(res.logs || []);
-        setLastRefresh(new Date());
-      }
-    } catch {
-      /* silent refresh */
-    }
-  }, []);
 
   useEffect(() => {
     const userData = localStorage.getItem('goodalarm_user');
@@ -113,19 +73,17 @@ export default function Dashboard() {
     }
     const parsed = JSON.parse(userData);
     setUser(parsed);
-    setGasUrlInput(getBaseUrl());
     loadData(parsed.userId);
-    checkGasVersion();
 
     autoRefreshTimer.current = setInterval(() => {
-      loadLogs(parsed.userId);
+      loadData(parsed.userId, true);
     }, 60 * 1000);
 
     return () => {
       if (autoRefreshTimer.current) clearInterval(autoRefreshTimer.current);
       if (toastTimer.current) clearTimeout(toastTimer.current);
     };
-  }, [navigate, loadData, loadLogs, checkGasVersion]);
+  }, [navigate, loadData]);
 
   useEffect(() => {
     if (location.state?.toast) {
@@ -174,46 +132,12 @@ export default function Dashboard() {
     }
   }, [configs.length, stats.activeCount, tabInitialized]);
 
-  const saveGasUrl = async () => {
-    if (!gasUrlInput.trim().includes('script.google.com')) {
-      showMessage('error', '올바른 GAS 웹 앱 URL(script.google.com/.../exec)을 입력해주세요.');
-      return;
-    }
-    setBaseUrl(gasUrlInput.trim());
-    setUrlSaved(true);
-    showMessage('success', '✅ GAS 연결 URL이 저장되었습니다. 서버 상태를 확인합니다...');
-    await checkGasVersion();
-    if (user) await loadData(user.userId);
-    setTimeout(() => setUrlSaved(false), 2000);
-  };
-
-  const handleSyncAllTriggers = async () => {
-    setSyncingTriggers(true);
-    try {
-      const res = await syncAllTriggersApi();
-      showMessage(res?.success ? 'success' : 'error', res?.message || '트리거 동기화 실패 (GAS v6.1 배포가 필요합니다)');
-      if (res?.success && user) {
-        await checkGasVersion();
-        await loadData(user.userId);
-      }
-    } catch {
-      showMessage('error', '트리거 동기화 중 오류가 발생했습니다.');
-    } finally {
-      setSyncingTriggers(false);
-    }
-  };
-
   const handleTestWebhook = async (conf) => {
     setTestLoading((prev) => ({ ...prev, [conf.configId]: true }));
     try {
-      const res = await testWebhookApi(user.userId, conf.configId);
-      if (!res || (typeof res === 'object' && Object.keys(res).length === 0)) {
-        setGasOutdated(true);
-        showMessage('error', '⚠️ GAS 연결 응답이 없습니다. 우측 상단 [GAS 설정]에서 연결을 확인해주세요.');
-      } else {
-        showMessage(res?.success ? 'success' : 'error', res?.message || '오류 발생');
-        if (res?.success) loadLogs(user.userId);
-      }
+      const res = await testWebhookApi(user.userId, conf.configId, conf.gasUrl || '');
+      showMessage(res?.success ? 'success' : 'error', res?.message || '웹훅 테스트 오류 발생');
+      if (res?.success) loadData(user.userId, true);
     } catch {
       showMessage('error', '서버 통신 오류');
     } finally {
@@ -225,15 +149,15 @@ export default function Dashboard() {
     const nextActive = conf.isActive === false;
     setToggleLoading((prev) => ({ ...prev, [conf.configId]: true }));
     try {
-      const res = await toggleConfigStatusApi(user.userId, conf.configId, nextActive);
+      const res = await toggleProgramStatusWithGas(user.userId, conf, nextActive);
       if (res?.success) {
         setConfigs((prev) =>
           prev.map((item) => (item.configId === conf.configId ? { ...item, isActive: nextActive } : item))
         );
         showMessage('success', res.message);
-        loadLogs(user.userId);
+        loadData(user.userId, true);
       } else {
-        showMessage('error', res?.message || '상태 변경은 GAS v6.1 배포 후 사용할 수 있습니다.');
+        showMessage('error', res?.message || '상태 변경에 실패했습니다. 해당 프로그램의 GAS 버전을 확인해주세요.');
       }
     } catch {
       showMessage('error', '서버 통신 오류');
@@ -261,12 +185,9 @@ export default function Dashboard() {
     setIsDeleteModalOpen(false);
     setLoading(true);
     try {
-      const res = await deleteConfigApi(user.userId, targetToDelete.configId);
+      const res = await deleteProgramWithGas(user.userId, targetToDelete);
       showMessage(res?.success ? 'success' : 'error', res?.message || '삭제 실패');
-      if (res?.success) {
-        deleteLocalProgramMeta(targetToDelete.configId, targetToDelete.sheetUrl);
-        loadData(user.userId);
-      }
+      loadData(user.userId);
     } catch {
       showMessage('error', '서버 통신 오류');
     } finally {
@@ -318,7 +239,7 @@ export default function Dashboard() {
       )}
 
       <div className="container animate-fade-in">
-        {/* ── 헤더 ── */}
+        {/* ── 헤더 (전역 GAS 입력 제거 · 개별 프로그램 생성 중심) ── */}
         <header className="glass-panel" style={{
           display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center',
           gap: '1rem', marginBottom: '1.5rem', padding: '1.25rem 1.75rem'
@@ -326,30 +247,12 @@ export default function Dashboard() {
           <div>
             <h1 style={{ fontSize: '1.45rem', margin: 0, color: 'var(--primary)' }}>Good Alarm · 프로그램 통합 관리</h1>
             <p style={{ margin: '0.25rem 0 0', fontSize: '0.88rem' }}>
-              환영합니다, <strong>{user.team} {user.name}</strong>님 · 교육·프로그램·행사별로 응답 스프레드시트를 등록해 독립 알람을 운영하세요.
+              환영합니다, <strong>{user.team} {user.name}</strong>님 · 교육·프로그램·행사별로 개별 GAS URL과 응답 시트를 독립 관리하세요.
             </p>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
             <button onClick={() => navigate('/config')} className="btn">
               <Plus size={17} /> 새 프로그램 만들기
-            </button>
-            <button
-              onClick={() => setIsGasModalOpen(true)}
-              className="btn btn-secondary"
-              title="중앙 GAS 백엔드 연결 설정"
-              style={{ position: 'relative' }}
-            >
-              <Settings size={15} />
-              <span>시스템 연결</span>
-              <span
-                style={{
-                  width: '8px',
-                  height: '8px',
-                  borderRadius: '50%',
-                  background: gasOutdated ? '#F59E0B' : '#10B981',
-                  display: 'inline-block',
-                }}
-              />
             </button>
             <button onClick={logout} className="btn btn-secondary">
               <LogOut size={16} /> 로그아웃
@@ -478,7 +381,7 @@ export default function Dashboard() {
                   <FolderKanban size={44} style={{ opacity: 0.2, marginBottom: '0.75rem' }} />
                   <p style={{ marginBottom: '1rem' }}>
                     {configs.length === 0
-                      ? '아직 생성된 교육·프로그램이 없습니다. 각 설문 응답 시트를 등록해 독립 알람을 시작해보세요!'
+                      ? '아직 생성된 교육·프로그램이 없습니다. 각 프로그램별 GAS URL과 응답 시트를 등록해 독립 알람을 시작해보세요!'
                       : '선택한 조건에 해당하는 프로그램이 없습니다.'}
                   </p>
                   <button onClick={() => navigate('/config')} className="btn btn-sm">
@@ -495,6 +398,7 @@ export default function Dashboard() {
                     const pct = getCapacityPercentage(applicantCount, capacity);
                     const barColor = pct >= 100 ? '#DC2626' : pct >= 80 ? '#D97706' : '#4F46E5';
                     const isMuted = statusMeta.key === 'expired' || statusMeta.key === 'paused';
+                    const hasIndependentGas = isIndependentGasUrl(conf.gasUrl);
 
                     return (
                       <li key={conf.configId} className={`program-card ${isMuted ? 'muted' : ''}`}>
@@ -507,6 +411,11 @@ export default function Dashboard() {
                             <span className="pill" style={{ background: statusMeta.bg, color: statusMeta.color, borderColor: statusMeta.border }}>
                               {statusMeta.label}
                             </span>
+                            {hasIndependentGas && (
+                              <span className="pill" style={{ background: '#F0F9FF', color: '#0369A1', borderColor: '#BAE6FD' }} title={conf.gasUrl}>
+                                <Server size={11} /> 독립 GAS
+                              </span>
+                            )}
                             {conf.sheetName && (
                               <span className="pill" style={{ background: '#F8FAFC', color: '#475569', borderColor: '#E2E8F0' }}>
                                 <FileSpreadsheet size={11} /> {conf.sheetName}
@@ -519,7 +428,7 @@ export default function Dashboard() {
                             )}
                             {conf.sheetError && (
                               <span className="pill" style={{ background: '#FEE2E2', color: '#B91C1C', borderColor: '#FECACA' }} title={conf.sheetError}>
-                                시트 권한 확인
+                                시트 확인 필요
                               </span>
                             )}
                           </div>
@@ -647,7 +556,7 @@ export default function Dashboard() {
             </div>
           </section>
 
-          {/* ── 우측: 최근 알람 발송 기록 ── */}
+          {/* ── 우측: 최근 알람 발송 기록 (모든 독립 GAS 통합) ── */}
           <section className="glass-panel" style={{ display: 'flex', flexDirection: 'column', minHeight: '620px' }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', marginBottom: '0.85rem' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -732,114 +641,6 @@ export default function Dashboard() {
           </section>
         </div>
       </div>
-
-      {/* ── 시스템 연결 설정 모달 (GAS 백엔드 관리 전용) ── */}
-      {isGasModalOpen && (
-        <div className="modal-backdrop" onClick={() => setIsGasModalOpen(false)}>
-          <div
-            className="glass-panel animate-fade-in"
-            style={{ width: '580px', maxWidth: '100%', background: 'white', maxHeight: '90vh', overflowY: 'auto' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', paddingBottom: '0.75rem', borderBottom: '1px solid var(--border-subtle)' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <Settings size={20} color="var(--primary)" />
-                <h2 style={{ margin: 0, fontSize: '1.15rem' }}>시스템 백엔드 연결 설정 (GAS)</h2>
-              </div>
-              <button onClick={() => setIsGasModalOpen(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }} aria-label="닫기">
-                <X size={20} />
-              </button>
-            </div>
-
-            <div style={{
-              background: '#EEF2FF', border: '1px solid #C7D2FE', borderRadius: '10px',
-              padding: '0.85rem 1rem', marginBottom: '1rem', fontSize: '0.84rem', color: '#3730A3', lineHeight: 1.55
-            }}>
-              <strong>안내:</strong> 여기는 전체 시스템을 구동하는 중앙 Google Apps Script 서버 주소(최초 1회 설정)입니다.
-              개별 교육·프로그램·행사 알람은 메인 화면의 <strong>「프로그램 생성」</strong>에서 각 설문의 <strong>구글 스프레드시트 URL</strong>만 입력하면 독립적으로 자동 연동됩니다.
-            </div>
-
-            {/* 연결 상태 */}
-            <div style={{
-              display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem',
-              padding: '0.75rem 0.95rem', borderRadius: '10px', marginBottom: '1rem',
-              background: gasOutdated ? '#FFFBEB' : '#ECFDF5',
-              border: `1px solid ${gasOutdated ? '#FDE68A' : '#A7F3D0'}`,
-              fontSize: '0.85rem',
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontWeight: 700, color: gasOutdated ? '#92400E' : '#065F46' }}>
-                {gasOutdated ? <AlertTriangle size={16} /> : <CheckCircle2 size={16} />}
-                {gasOutdated
-                  ? `백엔드 업데이트 권장 (권장 v${(GAS_REQUIRED_VERSION / 10).toFixed(1)}${gasVersion ? ` / 현재 v${(gasVersion / 10).toFixed(1)}` : ''})`
-                  : `정상 연결됨 (Backend v${(gasVersion / 10).toFixed(1)})`}
-              </div>
-              <button onClick={handleSyncAllTriggers} disabled={syncingTriggers} className="btn btn-secondary btn-sm">
-                <RefreshCw size={13} className={syncingTriggers ? 'spin-icon' : ''} />
-                {syncingTriggers ? '동기화 중...' : '전체 트리거 동기화'}
-              </button>
-            </div>
-
-            {/* 서비스 계정 공유 안내 */}
-            {serviceEmail && (
-              <div style={{
-                padding: '0.8rem 0.95rem', borderRadius: '10px', background: '#F8FAFC',
-                border: '1px solid var(--border-subtle)', marginBottom: '1rem', fontSize: '0.83rem'
-              }}>
-                <div style={{ fontWeight: 700, color: 'var(--text-main)', marginBottom: '0.3rem' }}>
-                  시트 공유용 백엔드 구글 계정
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                  <code style={{ background: 'white', border: '1px solid #E2E8F0', padding: '0.25rem 0.55rem', borderRadius: '6px', color: 'var(--primary)' }}>
-                    {serviceEmail}
-                  </code>
-                  <button onClick={() => handleCopyText(serviceEmail, '백엔드 계정이')} className="btn btn-secondary btn-sm">
-                    <Copy size={12} /> 이메일 복사
-                  </button>
-                </div>
-                <p style={{ margin: '0.4rem 0 0', fontSize: '0.78rem' }}>
-                  다른 계정에서 만든 구글 폼 응답 시트는 위 계정에 <strong>편집자</strong> 권한을 공유하면 독립 알람이 정상 작동합니다.
-                </p>
-              </div>
-            )}
-
-            {/* GAS 웹 앱 URL 입력 */}
-            <div className="input-group">
-              <label htmlFor="modalGasUrl">GAS 웹 앱 배포 URL (<code>/exec</code>)</label>
-              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                <input
-                  id="modalGasUrl"
-                  type="text"
-                  value={gasUrlInput}
-                  onChange={(e) => { setGasUrlInput(e.target.value); setUrlSaved(false); }}
-                  placeholder="https://script.google.com/macros/s/.../exec"
-                  className="input-field"
-                  style={{ flex: 1, minWidth: '220px', fontSize: '0.82rem' }}
-                />
-                <button onClick={saveGasUrl} className="btn" style={{ background: urlSaved ? '#059669' : 'var(--primary)' }}>
-                  {urlSaved ? <><Check size={15} /> 저장됨</> : '저장 및 확인'}
-                </button>
-              </div>
-            </div>
-
-            {gasOutdated && (
-              <div style={{
-                background: '#FFFBEB', border: '1px solid #FDE68A', borderRadius: '10px',
-                padding: '0.9rem 1rem', fontSize: '0.82rem', color: '#78350F', lineHeight: 1.8
-              }}>
-                <strong style={{ display: 'block', marginBottom: '0.3rem', color: '#92400E' }}>
-                  관리자용 백엔드 v{(GAS_REQUIRED_VERSION / 10).toFixed(1)} 업그레이드 절차 (1회)
-                </strong>
-                <div>① GAS 편집기에 최신 <code>gas_backend/Code.gs</code> 붙여넣기 → <code>Ctrl+S</code> 저장</div>
-                <div>② <strong>배포 → 배포 관리 → ✏️ → 새 버전</strong> 선택</div>
-                <div>③ <strong>다음 사용자 인증 정보로 실행: <u>나</u></strong> / <strong>액세스 권한: <u>모든 사용자</u></strong> 선택 후 <strong>배포</strong><br />
-                  <span style={{ color: '#B91C1C', fontWeight: 600 }}>※ &quot;웹 앱을 액세스하는 사용자&quot;나 &quot;Google 계정이 있는 모든 사용자&quot;를 선택하면 연결이 차단됩니다!</span>
-                </div>
-                <div>④ 복사한 웹 앱 URL(<code>/exec</code>)을 위에 저장 후 <strong>「전체 트리거 동기화」</strong> 클릭</div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
 
       {/* ── 삭제 확인 모달 (뷰포트 고정) ── */}
       {isDeleteModalOpen && targetToDelete && (
